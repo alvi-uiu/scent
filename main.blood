@@ -1,0 +1,234 @@
+/// The `scent` command.
+namespace scent
+
+pub const VERSION: str = "0.1.0";
+
+pub bundle World = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks };
+
+/// Something the person can put right.
+pub struct Trouble { why: str }
+
+priv const HELP: str = r#"scent finds code by what it does.
+
+  scent "where is login handled"             search this folder
+  scent "where is login handled" ../shop     search another one
+  scent related src/login.py:42              find code like the code on that line
+  scent mcp                                  answer a coding agent (see below)
+
+  -n NUMBER      how many places to show (5)
+  -l NUMBER      how many lines of each to show (10), 0 for none, or "all"
+  --docs         search documents instead of code
+  --config       search settings instead of code
+  --all          search all three
+  --json         print JSON
+
+To give it to a coding agent:
+
+  claude mcp add --scope user scent -- scent mcp
+  codex mcp add scent -- scent mcp
+
+scent reads .gitignore and .ignore, keeps its index in your cache folder, and never uses the network."#;
+
+/// How to search, and how much to show.
+pub struct Ask { query: str, folder: str, count: u64, lines: u64, what: What, json: bool, related: bool }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("scent: $path: $kind"); 1 }
+            NotAModel { why } => { std.sys.Stdio.eprintln("scent: $why"); 1 }
+            Trouble { why } => { std.sys.Stdio.eprintln("scent: $why"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("scent: that file isn't UTF-8"); 1 }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { World } fails { std.sys.IoError, NotAModel, Trouble, std.Malformed } {
+    let first = if args.is_empty() { "--help" } else { args[0].clone() }
+    if first == "--help" || first == "-h" || first == "help" && args.len() == 1 { say(HELP)?; return 0 }
+    if first == "--version" || first == "-V" { say("scent $VERSION")?; return 0 }
+    if first == "mcp" && args.len() == 1 { serve()?; return 0 }
+    if first == "pack" && args.len() == 4 { make(args[1], args[2], args[3])?; return 0 }
+    if first == "compare" && args.len() == 4 { compare(args[1], args[2], args[3])?; return 0 }
+    if first == "bench" && args.len() == 4 { bench(args[1], args[2], args[3])?; return 0 }
+
+    let ask = read_args(args)?
+    let out = answer(ask)?
+    if out.is_empty() { std.sys.Stdio.eprintln("scent: found nothing"); return 1 }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out))?
+    0
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$s\n"))? }
+
+pub fn read_args(args: Vec<str>) -> Ask fails { Trouble } {
+    let ask = Ask { query: "", folder: ".", count: 5, lines: 10, what: .Code, json: false, related: false }
+    let plain: Vec<str> = []
+    let i = 0u64
+    let words_only = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if words_only || !a.starts_with("-") || a.contains(" ") { plain.push(a); continue }
+        if a == "--" { words_only = true }
+        else if a == "--docs" { ask.what = .Docs }
+        else if a == "--config" { ask.what = .Config }
+        else if a == "--all" { ask.what = .All }
+        else if a == "--json" { ask.json = true }
+        else if a == "-n" || a == "-l" {
+            if i == args.len() { fail Trouble { why: "$a needs a number" } }
+            let v = args[i].clone()
+            i = i + 1
+            let n = if a == "-l" && v == "all" { ALL_LINES } else { std.num.parse_u64(v) catch { _ => fail Trouble { why: "$a needs a number, not \"$v\"" } } }
+            if a == "-n" { if n == 0 || n > 1000 { fail Trouble { why: "-n is from 1 to 1000" } }; ask.count = n } else { ask.lines = n }
+        }
+        else { fail Trouble { why: "there is no option $a. See: scent --help" } }
+    }
+    if plain.len() > 1 && (plain[0] == "search" || plain[0] == "related") { ask.related = plain[0] == "related"; let _: Option<str> = (try plain.remove(0)).ok() }
+    if plain.is_empty() { fail Trouble { why: "what should I look for? See: scent --help" } }
+    if plain.len() > 2 { fail Trouble { why: "put the question in quotes: scent \"where is login handled\"" } }
+    ask.query = plain[0].clone()
+    if plain.len() == 2 { ask.folder = plain[1].clone() }
+    if ask.query.trim().is_empty() { fail Trouble { why: "the question is empty" } }
+    ask
+}
+
+pub const ALL_LINES: u64 = 1000000000;
+
+/// The places found, as text or JSON. Nothing found is an empty text.
+pub fn answer(ask: Ask) -> str needs { World } fails { std.sys.IoError, Trouble } {
+    let root = std.sys.Fs.resolve(ask.folder) catch { _ => fail Trouble { why: "there is no folder ${ask.folder}" } }
+    let st = std.sys.Fs.stat(root) catch { _ => fail Trouble { why: "there is no folder ${ask.folder}" } }
+    if st.kind != std.sys.FileKind.Dir { fail Trouble { why: "${ask.folder} isn't a folder" } }
+    let model = open_model()?
+    defer close(move model)
+    let ix = open_index(model.view_of(), root, ask.what)
+    defer close(move ix)
+    let texts = Texts.new(root)
+    if ask.related {
+        let (path, line) = place(ask.query, root)?
+        let .Some(n) = piece_at(ix.view_of(), path, line) else { fail Trouble { why: "I know no code at $path:$line in $root" } }
+        return show(ask, ix.view_of(), related(model.view_of(), ix.view_of(), n, ask.count, mut texts), mut texts)
+    }
+    show(ask, ix.view_of(), search(model.view_of(), ix.view_of(), ask.query, ask.count, mut texts), mut texts)
+}
+
+/// `src/login.py:42` as a path in the folder and a line.
+priv fn place(s: str, root: str) -> (str, u32) fails { Trouble } {
+    let b: [u8] = s
+    let i = b.len
+    while i > 0 && b[i - 1] != ':' { i = i - 1 }
+    if i < 2 { fail Trouble { why: "say which line, as in src/login.py:42" } }
+    let line = std.num.parse_u64(s[i..]) catch { _ => fail Trouble { why: "say which line, as in src/login.py:42" } }
+    if line > 0xFFFFFFFF { fail Trouble { why: "there is no line $line" } }
+    let path = s[0..i - 1].clone()
+    if path.starts_with("$root/") { path = path[root.len + 1..].clone() }
+    while path.starts_with("./") { path = path[2..].clone() }
+    (path, line.to_u32())
+}
+
+priv fn show(ask: Ask, ix: [u8], hits: Vec<Hit>, mut texts: Texts) -> str needs { World } {
+    let out = std.bytes.Bytes.new()
+    let color = !ask.json && std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    if ask.json { out.push_byte('[') }
+    for n in 0..hits.len() {
+        let p = piece_of(ix, hits[n].piece)
+        let path = path_of(ix, file_of(ix, hits[n].piece))
+        let t = texts.of(ix, hits[n].piece)
+        let shown = first_lines(t.view_of(), ask.lines)
+        if ask.json {
+            if n > 0 { out.push_byte(',') }
+            out.push_str("{\"path\":")
+            std.json.push_str(mut out, std.text.from_utf8_lossy(path))
+            out.push_str(",\"start_line\":${p.line},\"end_line\":${p.last_line},\"score\":${hits[n].score}")
+            if ask.lines > 0 { out.push_str(",\"content\":"); std.json.push_str(mut out, std.text.from_utf8_lossy(shown)) }
+            out.push_byte('}')
+            continue
+        }
+        if color { out.push_str("\x1b[1;35m") }
+        out.push_bytes(path)
+        if color { out.push_str("\x1b[0m") }
+        out.push_str(":${p.line}-${p.last_line}\n")
+        if shown.len > 0 {
+            push_short(mut out, shown)
+            if n + 1 < hits.len() { out.push_byte('\n') }
+        }
+    }
+    if hits.is_empty() && !ask.json { return "" }
+    if ask.json { out.push_str("]\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Writes lines, and only the start of those that no one wrote by hand.
+priv fn push_short(mut out: std.bytes.Bytes, t: [u8]) {
+    let at = 0u64
+    while at < t.len {
+        let end = std.bytes.find_byte(t, at, t.len, '\n')
+        let to = end
+        if end - at > 400 { to = at + 400; while to > at && t[to] & 0xC0 == 0x80 { to = to - 1 } }
+        out.push_bytes(t[at..to])
+        out.push_str(if to < end { " …\n" } else { "\n" })
+        at = end + 1
+    }
+}
+
+/// The first lines of a text, without the blank lines at its start and end.
+priv fn first_lines(t: [u8], count: u64) -> [u8] from { t } {
+    let a = 0u64
+    let i = 0u64
+    while i < t.len && t[i] <= ' ' { if t[i] == '\n' { a = i + 1 }; i = i + 1 }
+    let b = a
+    let n = 0u64
+    while b < t.len && n < count { let e = std.bytes.find_byte(t, b, t.len, '\n'); b = if e < t.len { e + 1 } else { e }; n = n + 1 }
+    while b > a && t[b - 1] <= ' ' { b = b - 1 }
+    t[a..b]
+}
+
+/// The model file, from `SCENT_MODEL` or where the installer puts it.
+pub fn open_model() -> std.ReadMap needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let at = std.sys.Env.var("SCENT_MODEL") ?? ""
+    if at.is_empty() {
+        let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        if data.is_empty() { data = "${std.sys.Env.var("HOME") ?? ""}/.local/share" }
+        at = "$data/scent/model"
+    }
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(at)) catch { _ => fail Trouble { why: "I can't read my model file, $at. Install scent again, or set SCENT_MODEL." } }
+    if !is_parts(m.view_of(), MAGIC, PARTS) {
+        close(move m)
+        fail Trouble { why: "$at isn't a model file for this version. Install scent again." }
+    }
+    m
+}
+
+/// The up-to-date index of a folder, in the cache folder.
+priv fn open_index(model: [u8], root: str, what: What) -> std.ReadMap needs { World } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = std.sys.Env.var("SCENT_CACHE") ?? ""
+    if cache.is_empty() {
+        let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if base.is_empty() { base = if std.os.linux() { "$home/.cache" } else { "$home/Library/Caches" } }
+        cache = "$base/scent"
+    }
+    let _: Option<()> = (try std.sys.Fs.make_dir_all(cache)).ok()
+    let name = std.text.from_utf8_lossy(split_path(root).1)
+    let kind = match what { .Code => "code", .Docs => "docs", .Config => "config", .All => "all" }
+    open_at(model, root, "$cache/$name-${std.hash.fnv1a(std.bytes.of_str(root))}.$kind", what)
+}
+
+/// Opens an index after bringing it up to date. If it can't be saved, as in the sandbox of some agents, the search
+/// works all the same.
+pub fn open_at(model: [u8], root: str, at: str, what: What) -> std.ReadMap needs { World } {
+    let found = find_files(root, what)
+    let old = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(at)) catch { _ => std.ReadMap.empty() }
+    let good = is_index(old.view_of(), model, root)
+    let none: [u8] = b""
+    let new = update(model, root, found, if good { old.view_of() } else { none })
+    if new is .Some(b) {
+        close(move old)
+        let _: Option<()> = (try std.sys.Fs.write_atomic(at, b.view_of())).ok()
+        return std.ReadMap.from_vec(b.view_of().to_vec())
+    }
+    old
+}
+
+pub fn close(move m: std.ReadMap) { let _: Option<()> = (try m.close()).ok() }

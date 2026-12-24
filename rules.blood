@@ -1,0 +1,314 @@
+/// The rules that put the pieces found in order. They and all their numbers are those of semble.
+namespace scent
+
+/// The words before the name of something that is defined there.
+priv const DEFINES: [str; 19] = [
+    "class", "module", "defmodule", "def", "interface", "struct", "enum", "trait", "type", "func", "function", "object",
+    "fn", "fun", "package", "namespace", "protocol", "record", "typedef",
+];
+priv const DEFINES_SQL: [str; 4] = ["create table", "create view", "create procedure", "create function"];
+
+priv const COMMON: str = " a an and are as at be by do does for from has have how if in is it not of on or the to was what when where which who why with ";
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+priv fn low(d: [u8]) -> std.bytes.Bytes { let b = std.bytes.Bytes.with_capacity(d.len); for x in d { b.push_byte(if is_upper(x) { x + 32 } else { x }) }; b }
+priv fn starts(d: [u8], w: [u8]) -> bool { d.len >= w.len && std.bytes.eq(d[0..w.len], w) }
+priv fn ends(d: [u8], w: [u8]) -> bool { d.len >= w.len && std.bytes.eq(d[d.len - w.len..], w) }
+
+priv fn trim(d: [u8]) -> [u8] from { d } {
+    let a = 0u64
+    let b = d.len
+    while a < b && is_space(d[a]) { a = a + 1 }
+    while b > a && is_space(d[b - 1]) { b = b - 1 }
+    d[a..b]
+}
+
+/// The length of `::`, `\`, `->` or `.` at the start.
+priv fn joint(d: [u8]) -> u64 {
+    if starts(d, "::") || starts(d, "->") { 2 } else if d.len > 0 && (d[0] == '\\' || d[0] == '.') { 1 } else { 0 }
+}
+
+/// Is the question the name of something, such as `Client`, `my_func` or `Sinatra::Base`?
+pub fn is_symbol(query: str) -> bool {
+    let q = trim(query)
+    if q.is_empty() || is_digit(q[0]) { return false }
+    let i = 0u64
+    let joined = false
+    let marked = is_upper(q[0]) || q[0] == '_'
+    loop {
+        if i == q.len || !is_word(q[i]) || is_digit(q[i]) { return false }
+        while i < q.len && is_word(q[i]) { if is_upper(q[i]) || q[i] == '_' { marked = true }; i = i + 1 }
+        if i == q.len { return joined || marked }
+        let j = joint(q[i..])
+        if j == 0 { return false }
+        joined = true
+        i = i + j
+    }
+}
+
+/// The last name in `Sinatra::Base`.
+priv fn last_name(q: [u8]) -> [u8] from { q } {
+    for s in ["::", "\\", "->", "."] {
+        let w: [u8] = s
+        let i = q.len
+        while i >= w.len { if std.bytes.eq(q[i - w.len..i], w) { return q[i..] }; i = i - 1 }
+    }
+    q
+}
+
+/// Is `name` defined in this text?
+priv fn defines(text: [u8], name: [u8]) -> bool {
+    if name.is_empty() { return false }
+    let at = 0u64
+    loop {
+        at = std.bytes.find(text, at, text.len, name)
+        if at == text.len { break }
+        if is_definition(text, at, name.len, false) { return true }
+        at = at + 1
+    }
+    // SQL is written in capitals or not.
+    let t = low(text)
+    if std.bytes.find(t.view_of(), 0, t.len(), "create ") == t.len() { return false }
+    let n = low(name)
+    at = 0
+    loop {
+        at = std.bytes.find(t.view_of(), at, t.len(), n.view_of())
+        if at == t.len() { return false }
+        if is_definition(t.view_of(), at, n.len(), true) { return true }
+        at = at + 1
+    }
+}
+
+/// Does the name at `at` follow a word such as `class`, perhaps with namespaces between them?
+priv fn is_definition(t: [u8], at: u64, len: u64, sql: bool) -> bool {
+    let after = at + len
+    if after < t.len {
+        let b = t[after]
+        if !is_space(b) && b != '<' && b != '(' && b != '{' && b != ':' && b != '[' && b != ';' { return false }
+    }
+    let i = at
+    loop {
+        let j = if i >= 1 && t[i - 1] == '.' { 1u64 } else if i >= 2 && t[i - 1] == ':' && t[i - 2] == ':' { 2u64 } else { 0u64 }
+        if j == 0 { break }
+        let k = i - j
+        while k > 0 && is_word(t[k - 1]) { k = k - 1 }
+        if k == i - j || is_digit(t[k]) { return false }
+        i = k
+    }
+    if i == 0 || !is_space(t[i - 1]) { return false }
+    while i > 0 && is_space(t[i - 1]) { i = i - 1 }
+    if sql { for w in DEFINES_SQL { if ends(t[0..i], w) && (i == w.len || is_space(t[i - w.len - 1])) { return true } } }
+    else { for w in DEFINES { if ends(t[0..i], w) && (i == w.len || is_space(t[i - w.len - 1])) { return true } } }
+    false
+}
+
+/// The name of the file of a piece, in small letters and without its ending.
+priv fn file_stem(ix: [u8], file: u32) -> std.bytes.Bytes { low(stem_of(split_path(path_of(ix, file)).1)) }
+
+priv fn without_lines(d: [u8]) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for x in d { if x != '_' { b.push_byte(x) } }; b }
+priv fn without_s(d: [u8]) -> [u8] from { d } { let n = d.len; while n > 0 && d[n - 1] == 's' { n = n - 1 }; d[0..n] }
+
+/// Is the file called like the name, but for `_` and the plural?
+priv fn same_name(stem: [u8], name: [u8]) -> bool {
+    let plain = without_lines(stem)
+    std.bytes.eq(stem, name) || std.bytes.eq(plain.view_of(), name) || std.bytes.eq(without_s(stem), name) || std.bytes.eq(without_s(plain.view_of()), name)
+}
+
+/// Prefers files with several good pieces, by lifting the best of each.
+priv fn prefer_files(ix: [u8], mut hits: Vec<Hit>) {
+    let most = highest(hits)
+    let files: Vec<u32> = []
+    let sums: Vec<f64> = []
+    let tops: Vec<u64> = []
+    for n in 0..hits.len() {
+        let file = file_of(ix, hits[n].piece)
+        let f = 0u64
+        while f < files.len() && files[f] != file { f = f + 1 }
+        if f == files.len() { files.push(file); sums.push(0.0); tops.push(n) }
+        sums[f] = sums[f] + hits[n].score
+        if hits[n].score > hits[tops[f]].score { tops[f] = n }
+    }
+    let largest = 0.0f64
+    for s in sums { if s > largest { largest = s } }
+    if largest == 0.0 { return }
+    for f in 0..files.len() { hits[tops[f]].score = hits[tops[f]].score + most * 0.3 * sums[f] / largest }
+}
+
+/// Lifts the pieces that define one of the names, also those that no model found but in a file with a fitting name.
+priv fn prefer_defining(ix: [u8], names: Vec<str>, unit: f64, mut hits: Vec<Hit>, mut texts: Texts, fits: |[u8]| -> bool) needs { std.sys.Fs } {
+    let found = hits.len()
+    for n in 0..found { hits[n].score = hits[n].score + defining(ix, names, unit, hits[n].piece, mut texts) }
+    for f in 0..count_files(ix) {
+        if !fits(file_stem(ix, f).view_of()) { continue }
+        let (from, to) = pieces_of(ix, f)
+        for p in from..to {
+            let had = false
+            for n in 0..found { if hits[n].piece == p { had = true } }
+            if had { continue }
+            let score = defining(ix, names, unit, p, mut texts)
+            if score > 0.0 { hits.push(Hit { piece: p, score }) }
+        }
+    }
+}
+
+priv fn defining(ix: [u8], names: Vec<str>, unit: f64, piece: u32, mut texts: Texts) -> f64 needs { std.sys.Fs } {
+    let t = texts.of(ix, piece)
+    if !(names.any { n => defines(t.view_of(), n) }) { return 0.0 }
+    let stem = file_stem(ix, file_of(ix, piece))
+    if (names.any { n => same_name(stem.view_of(), low(n).view_of()) }) { unit * 1.5 } else { unit }
+}
+
+priv fn prefer_symbol(ix: [u8], query: str, most: f64, mut hits: Vec<Hit>, mut texts: Texts) needs { std.sys.Fs } {
+    let q = trim(query)
+    let last = last_name(q)
+    let names: Vec<str> = [std.text.from_utf8_lossy(last)]
+    if last.len != q.len { names.push(std.text.from_utf8_lossy(q)) }
+    let name = low(last)
+    prefer_defining(ix, names, most * 3.0, mut hits, mut texts) { stem => same_name(stem, name.view_of()) }
+}
+
+/// The same for names such as `StateManager` within a question, at half the strength.
+priv fn prefer_named(ix: [u8], query: str, most: f64, mut hits: Vec<Hit>, mut texts: Texts) needs { std.sys.Fs } {
+    let q: [u8] = query
+    let names: Vec<str> = []
+    let small: Vec<std.bytes.Bytes> = []
+    let i = 0u64
+    while i < q.len {
+        let from = i
+        while i < q.len && (is_word(q[i]) || q[i] >= 128) { i = i + 1 }
+        if is_camel(q[from..i]) && !(names.any { n => std.bytes.eq(n, q[from..i]) }) {
+            names.push(std.text.from_utf8_lossy(q[from..i]))
+            small.push(low(q[from..i]))
+        }
+        i = i + 1
+    }
+    if names.is_empty() { return }
+    prefer_defining(ix, names, most * 1.5, mut hits, mut texts) { stem => begins_one(stem, small) }
+}
+
+/// Is the file called like the start of one of the names?
+priv fn begins_one(stem: [u8], names: Vec<std.bytes.Bytes>) -> bool {
+    let plain = without_lines(stem)
+    for n in names {
+        if std.bytes.eq(stem, n.view_of()) || std.bytes.eq(plain.view_of(), n.view_of()) { return true }
+        if stem.len >= 4 && starts(n.view_of(), stem) || plain.len() >= 4 && starts(n.view_of(), plain.view_of()) { return true }
+    }
+    false
+}
+
+/// `StateManager` or `stateManager`, but not `State`, `HTTP` or `my_State`.
+priv fn is_camel(w: [u8]) -> bool {
+    if w.len < 3 { return false }
+    for b in w { if b == '_' || b >= 128 { return false } }
+    if is_upper(w[0]) { if !is_lower(w[1]) { return false }; for b in w[2..] { if is_upper(b) { return true } } }
+    else if is_lower(w[0]) { for b in w[1..w.len - 1] { if is_upper(b) { return true } } }
+    false
+}
+
+/// The parts of `HandlerStack` or `my_func`, and the whole, in small letters.
+priv fn name_parts(name: [u8], mut out: Vec<std.bytes.Bytes>) {
+    out.push(low(name))
+    let i = 0u64
+    let lines = std.bytes.find_byte(name, 0, name.len, '_') < name.len
+    while i < name.len {
+        let from = i
+        if lines { while i < name.len && name[i] != '_' { i = i + 1 } }
+        else if is_digit(name[i]) { while i < name.len && is_digit(name[i]) { i = i + 1 } }
+        else {
+            while i < name.len && is_upper(name[i]) { i = i + 1 }
+            if i > from + 1 && i < name.len && is_lower(name[i]) { i = i - 1 }
+            else if i <= from + 1 { while i < name.len && is_lower(name[i]) { i = i + 1 } }
+        }
+        if i == from { i = i + 1; continue }
+        out.push(low(name[from..i]))
+    }
+}
+
+/// Lifts the pieces of files whose name or folder has words of the question.
+priv fn prefer_paths(ix: [u8], query: str, most: f64, mut hits: Vec<Hit>) {
+    let q: [u8] = query
+    let words: Vec<std.bytes.Bytes> = []
+    let i = 0u64
+    while i < q.len {
+        if !is_word(q[i]) || is_digit(q[i]) { i = i + 1; continue }
+        let from = i
+        while i < q.len && is_word(q[i]) { i = i + 1 }
+        if i - from < 3 { continue }
+        let w = low(q[from..i])
+        if std.bytes.find(COMMON, 0, COMMON.len, " ${std.text.from_utf8_lossy(w.view_of())} ") < COMMON.len { continue }
+        if !(words.any { x => std.bytes.eq(x.view_of(), w.view_of()) }) { words.push(w) }
+    }
+    if words.is_empty() { return }
+    for n in 0..hits.len() {
+        let (folder, name) = split_path(path_of(ix, file_of(ix, hits[n].piece)))
+        let parts: Vec<std.bytes.Bytes> = []
+        name_parts(stem_of(name), mut parts)
+        let parent = split_path(folder).1
+        if !parent.is_empty() { name_parts(parent, mut parts) }
+        let found = 0u64
+        for w in words { if (parts.any { p => alike(w.view_of(), p.view_of()) }) { found = found + 1 } }
+        let share = found.to_f64() / words.len().to_f64()
+        if share >= 0.1 { hits[n].score = hits[n].score + most * share }
+    }
+}
+
+/// The same, or one the start of the other, as in "dependency" and "dep".
+priv fn alike(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b) || (if a.len <= b.len { a.len >= 3 && starts(b, a) } else { b.len >= 3 && starts(a, b) })
+}
+
+/// The best `limit` pieces. Tests, examples and the like count less, and so does each further piece of the same file.
+priv fn best(ix: [u8], mut hits: Vec<Hit>, limit: u64) -> Vec<Hit> {
+    for n in 0..hits.len() { hits[n].score = hits[n].score * path_worth(path_of(ix, file_of(ix, hits[n].piece))) }
+    hits.sort_by { (a: Hit, b: Hit) -> std.Ordering => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let out: Vec<Hit> = []
+    let files: Vec<u32> = []
+    for h in hits {
+        if out.len() == limit && h.score <= out[limit - 1].score { break }
+        let file = file_of(ix, h.piece)
+        let score = h.score
+        for f in files { if f == file { score = score * 0.3 } }
+        files.push(file)
+        keep(mut out, limit, Hit { piece: h.piece, score })
+    }
+    out
+}
+
+priv fn path_worth(path: [u8]) -> f64 {
+    let tests = is_test_name(split_path(path).1)
+    let old = false
+    let example = false
+    let from = 0u64
+    while from <= path.len {
+        let to = std.bytes.find_byte(path, from, path.len, '/')
+        let d = path[from..to]
+        for w in ["test", "tests", "__tests__", "spec", "testing"] { if std.bytes.eq(d, w) { tests = true } }
+        for w in ["compat", "_compat", "legacy"] { if std.bytes.eq(d, w) { old = true } }
+        for w in ["example", "examples", "_example", "_examples", "doc_src", "docs_src"] { if std.bytes.eq(d, w) { example = true } }
+        from = to + 1
+    }
+    let name = split_path(path).1
+    let w = 1.0f64
+    if tests { w = w * 0.3 }
+    if std.bytes.eq(name, "__init__.py") || std.bytes.eq(name, "package-info.java") { w = w * 0.5 }
+    if old { w = w * 0.3 }
+    if example { w = w * 0.3 }
+    if ends(name, ".d.ts") { w = w * 0.7 }
+    w
+}
+
+/// Names of test files in many languages.
+priv fn is_test_name(name: [u8]) -> bool {
+    for w in ["_test.py", "_test.go", "Test.java", "Tests.java", "Test.php", "_spec.rb", "_test.rb",
+        ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx",
+        "Test.kt", "Tests.kt", "Spec.kt", "Test.swift", "Tests.swift", "Spec.swift", "Test.cs", "Tests.cs",
+        "_test.cpp", "_test.c", "Spec.scala", "Suite.scala", "Test.scala", "_test.dart", "_spec.lua", "_test.lua"] {
+        if ends(name, w) { return true }
+    }
+    if !starts(name, "test_") { return false }
+    for w in [".py", ".cpp", ".c", ".dart", ".lua"] { if ends(name, w) { return true } }
+    starts(name, "test_helper") && std.bytes.find_byte(name, 0, name.len, '.') + 1 < name.len
+}

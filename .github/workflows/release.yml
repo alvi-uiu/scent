@@ -1,0 +1,50 @@
+# Pushing a tag such as v0.1.0 builds the downloads and makes a draft release. Publish it by hand.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: scent-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: scent-linux-arm64 }
+          - { os: macos-15, name: scent-macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/lib/llvm-18/bin/clang" >> "$GITHUB_ENV"
+      - name: Install Blood
+        run: |
+          curl -fsSL -o blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.21/tools/install/install.sh
+          sh blood-install.sh --version 0.0.21
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test
+      - run: blood build scent.main --release -o build/scent
+      - run: tools/get_model.sh build/scent build/model
+      - run: python3 tools/compare.py build/scent build/model
+      - run: python3 tests/test_cli.py build/scent build/model
+      - run: mkdir out && cp build/scent out/${{ matrix.name }}
+      - if: matrix.name == 'scent-linux-x86_64'
+        run: cp build/model out/scent-model
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.name }}", path: out }
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - run: cd files && sha256sum scent-* > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --title "scent $GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+        env: { GH_TOKEN: "${{ github.token }}" }

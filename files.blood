@@ -1,0 +1,63 @@
+/// Finding the files to search.
+namespace scent
+
+@derive(Copy, Eq)
+pub enum What { Code, Docs, Config, All }
+
+pub struct Found { path: str, size: u64, time: u64 }
+
+/// Larger files are data or made by a program.
+priv const LARGEST: u64 = 1000000;
+
+/// Folders that hold copies of other people's work, or things made by a program.
+priv const SKIPPED: [str; 16] = [
+    ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".cache", ".semble", ".next", "dist", "build", ".eggs",
+];
+
+/// All files under `root` of the kind that is asked for, without what `.gitignore` and `.ignore` leave out, in order.
+pub fn find_files(root: str, what: What) -> Vec<Found> needs { std.sys.Fs } {
+    let options = walk.Options.new([root.clone()])
+    options.hidden = true
+    options.gitignore = walk.GitIgnorePolicy.Always
+    for s in SKIPPED { options.excludes.push(walk.Glob.parse("$s/")) }
+    let w = walk.Walk.new(options)
+    let out: Vec<Found> = []
+    while w.next() is .Some(e) {
+        if e.kind != std.sys.FileKind.File || !is_kind(e.name, what) { continue }
+        let st = std.sys.Fs.stat(e.path) catch { _ => continue }
+        if st.len == 0 || st.len > LARGEST { continue }
+        out.push(Found { path: e.rel.clone(), size: st.len, time: if st.modified.ns < 0 { 0 } else { st.modified.ns.to_u64() } })
+    }
+    out.sort_by { (a: Found, b: Found) -> std.Ordering => a.path.cmp(b.path) }
+    out
+}
+
+priv fn is_kind(name: str, what: What) -> bool {
+    let b: [u8] = name
+    let dot = b.len
+    while dot > 0 && b[dot - 1] != '.' { dot = dot - 1 }
+    if dot < 2 || dot == b.len || b.len - dot > 14 { return false }
+    let key = std.bytes.Bytes.with_capacity(20)
+    key.push_byte(' ')
+    for x in b[dot - 1..] { key.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+    key.push_byte(' ')
+    let k = key.view_of()
+    match what {
+        .Code => has(CODE, k),
+        .Docs => has(DOCS, k),
+        .Config => has(CONFIG, k),
+        .All => has(CODE, k) || has(DOCS, k) || has(CONFIG, k),
+    }
+}
+
+priv fn has(list: [u8], key: [u8]) -> bool { std.bytes.find(list, 0, list.len, key) < list.len }
+
+/// The text of a file, or nothing if it cannot be read or isn't text.
+pub fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut b) catch { _ => b.clear() }
+    let head = if b.len() < 8000 { b.len() } else { 8000u64 }
+    if std.bytes.find_byte(b.view_of(), 0, head, 0) < head { b.clear() }
+    b
+}

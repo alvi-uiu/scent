@@ -1,0 +1,65 @@
+/// The commands that make the model file and check scent against the original. They are for tools/ and not in the help.
+namespace scent
+
+/// Answers a file of questions, one on each line, for tools/bench.py.
+pub fn bench(model: str, root: str, questions: str) needs { World } fails { std.sys.IoError, std.Malformed } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model))?
+    defer close(move m)
+    let t0 = std.perf.now_ns()
+    let ix = open_at(m.view_of(), root, "$questions.index", .Code)
+    defer close(move ix)
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    for q in std.sys.Fs.read_text(questions)?.lines() {
+        let texts = Texts.new(root)
+        for h in search(m.view_of(), ix.view_of(), q, 10, mut texts) {
+            let p = piece_of(ix.view_of(), h.piece)
+            out.push_bytes(path_of(ix.view_of(), file_of(ix.view_of(), h.piece)))
+            out.push_str("\t${p.line}\t${p.last_line}\t${p.end - p.start}\t${h.score}\n")
+        }
+        out.push_byte('\n')
+    }
+    let t2 = std.perf.now_ns()
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.eprintln("${(t1 - t0) / 1000} ${(t2 - t1) / 1000} ${count_pieces(ix.view_of())} ${ix.len()}")
+}
+
+/// Makes the model file from the folders of the two models.
+pub fn make(dense: str, sparse: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotAModel } {
+    let d = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("$dense/model.safetensors", mut d)?
+    let s = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("$sparse/model.safetensors", mut s)?
+    let out = pack(d.view_of(), std.sys.Fs.read_text("$dense/tokenizer.json")?, s.view_of(), std.sys.Fs.read_text("$sparse/tokenizer.json")?)?
+    std.sys.Fs.write_atomic(to, out.view_of())?
+}
+
+/// Writes what the models make of a JSON list of texts, for tools/compare.py.
+pub fn compare(model: str, texts: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model))?
+    defer close(move m)
+    let file = m.view_of()
+    let all = std.json.decode<std.json.Value>(std.sys.Fs.read_text(texts)?) catch { _ => std.json.Value.Null }
+    let r = Reader.new()
+    let out = std.bytes.Bytes.with_capacity(8000000)
+    let sum = Vec.filled<i32>(WIDTH, 0)
+    let nothing: [u8] = b""
+    if all is .List { items } {
+        for i in 0..items.len() {
+            let t = if items[i] is .Str { value } { value.clone() } else { "" }
+            let ids = r.dense_pieces(file, t)
+            out.push_u32_le(ids.len().to_u32())
+            for x in ids { out.push_u32_le(x) }
+            let w = r.read(file, t, nothing, mut sum)
+            let long = 0.0f64
+            for x in sum { long = long + x.to_f64() * x.to_f64() }
+            for x in sum { out.push_u32_le((if long == 0.0 { 0.0f64 } else { x.to_f64() / long.sqrt() }).to_f32().to_bits()) }
+            for y in [w, r.ask(file, t)] {
+                out.push_u32_le(y.ids.len().to_u32())
+                for x in y.ids { out.push_u32_le(x) }
+                for x in y.values { out.push_u32_le(x.to_bits()) }
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(to, out.view_of())?
+}

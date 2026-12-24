@@ -1,0 +1,109 @@
+/// Cutting a file into pieces of up to [`PIECE`] bytes, at the places where a reader would: at little indentation, after
+/// a blank line, and never between a comment and what it is about. It needs no grammar, so it works for every language.
+namespace scent
+
+pub const PIECE: u64 = 750;
+priv const LONG_LINE: u64 = 3000;   // Longer lines are cut too. No one wrote them by hand.
+
+@derive(Copy)
+pub struct Piece { start: u32, end: u32, line: u32, last_line: u32 }
+
+@derive(Copy)
+priv struct Line { start: u64, number: u32, cost: f32 }
+
+pub fn cut(text: [u8]) -> Vec<Piece> {
+    let lines: Vec<Line> = []
+    let at = 0u64
+    let number = 1u32
+    let before: [u8] = text[0..0]
+    while at < text.len {
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        if end < text.len { end = end + 1 }
+        let indent = 0u64
+        let from = at
+        while from < end && (text[from] == ' ' || text[from] == '\t' || text[from] == '\r' || text[from] == '\n') {
+            indent = indent + if text[from] == '\t' { 4 } else { 1 }
+            from = from + 1
+        }
+        let to = end
+        while to > from && text[to - 1] <= ' ' { to = to - 1 }
+        let body = text[from..to]
+        lines.push(Line { start: at, number, cost: cost(body, indent, before) })
+        while end - at > LONG_LINE {
+            at = at + LONG_LINE
+            while text[at] & 0xC0 == 0x80 && at + 1 < end { at = at + 1 }
+            lines.push(Line { start: at, number, cost: 0.0 })
+        }
+        before = body
+        number = number + 1
+        at = end
+    }
+    let n = lines.len()
+    lines.push(Line { start: text.len, number, cost: 0.0 })
+
+    let out: Vec<Piece> = []
+    let first = 0u64
+    while first < n {
+        let base = lines[first].start
+        let next = first + 1
+        while next < n && lines[next + 1].start - base <= PIECE { next = next + 1 }
+        if next < n {
+            // The piece is full. The best place to end it is in its second half.
+            let best = next
+            let least = lines[next].cost
+            let i = next
+            while i - 1 > first && lines[i - 1].start - base >= PIECE / 2 {
+                i = i - 1
+                let c = lines[i].cost + 2.0 * (lines[next].start - lines[i].start).to_f32() / PIECE.to_f32()
+                if c < least { best = i; least = c }
+            }
+            next = best
+        }
+        let end = lines[next].start
+        if !is_blank(text[base..end]) {
+            out.push(Piece { start: base.to_u32(), end: end.to_u32(), line: lines[first].number, last_line: lines[next - 1].number })
+        }
+        first = next
+    }
+    out
+}
+
+/// How bad it is to cut before a line.
+priv fn cost(body: [u8], indent: u64, before: [u8]) -> f32 {
+    if body.is_empty() { return 1000.0 }
+    let c = (if indent > 24 { 24u64 } else { indent }).to_f32() / 4.0
+    if closes(body) { c = c + 3.0 }
+    if !before.is_empty() { c = c + if leads(before) { 3.0 } else { 1.0 } }
+    c
+}
+
+priv fn is_blank(d: [u8]) -> bool { for b in d { if b > ' ' { return false } }; true }
+
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+/// Does the line start with this word?
+priv fn has_word(d: [u8], w: [u8]) -> bool {
+    d.len >= w.len && std.bytes.eq(d[0..w.len], w) && (d.len == w.len || !is_word(d[w.len]))
+}
+
+/// Does the line end something that was begun above it?
+priv fn closes(d: [u8]) -> bool {
+    if d[0] == ')' || d[0] == ']' || d[0] == '}' || d[0] == '>' || d[0] == ';' || d[0] == ',' { return true }
+    if d.len > 1 && (d[0] == '*' && d[1] == '/' || d[0] == '<' && d[1] == '/') { return true }
+    has_word(d, "end") || has_word(d, "fi") || has_word(d, "done") || has_word(d, "esac")
+}
+
+/// Does the line belong to the one below it, as a comment or an attribute does?
+priv fn leads(d: [u8]) -> bool {
+    let next = if d.len > 1 { d[1] } else { 0u8 }
+    if d[0] == '*' || d[0] == '@' { return true }
+    if d[0] == '/' { return next == '/' || next == '*' }
+    if d[0] == '-' { return next == '-' }
+    if d[0] == '[' { return is_word(next) && !(next >= '0' && next <= '9') && next != '_' }
+    if d[0] == '"' { return d.len > 2 && next == '"' && d[2] == '"' }
+    if d[0] != '#' { return false }
+    let i = 1u64
+    while i < d.len && d[i] <= ' ' { i = i + 1 }
+    for w in ["if", "ifdef", "ifndef", "endif", "else", "elif", "define", "include", "undef", "pragma"] { if has_word(d[i..], w) { return false } }
+    true
+}

@@ -1,0 +1,139 @@
+/// The two models. Both are tables: neither has layers to run.
+///
+/// The dense one (minishlab/blink-code-16M-int8) has 256 numbers for each piece of a word, and a text is their average.
+/// The sparse one (minishlab/shimmer) has for each piece a few related pieces with a value, and a text is their sum, damped
+/// for long texts and for repeated words as in BM25.
+namespace scent
+
+pub const WIDTH: u64 = 256;
+
+priv const K1: f32 = 0.2;
+priv const LENGTH_POWER: f32 = -0.4;
+priv const POOL_POWER: f32 = 0.7;
+
+/// Turns texts into numbers. It keeps its memory from one text to the next.
+pub struct Reader {
+    words: Words
+    pieces: Vec<u32>
+    sum: Vec<f32>
+    seen: Vec<u32>
+}
+
+/// The pieces that describe a text, in order, each with its weight.
+pub struct Weights { ids: Vec<u32>, values: Vec<f32> }
+
+pub fn Reader.new() -> Reader { Reader { words: Words.new(), pieces: Vec.with_capacity<u32>(1024), sum: [], seen: [] } }
+
+/// Reads a text for both models. The sum of the rows of its words goes to `sum`, 256 numbers, and its weights are
+/// returned. `extra` is only for the sparse model.
+pub fn Reader.read(mut r: Reader, file: [u8], text: [u8], extra: [u8], mut sum: Vec<i32>) -> Weights {
+    let special = has_special(text)
+    r.words.clear()
+    r.words.add(file, text, true, special)
+    r.direction(file, mut sum)
+    if special { r.words.clear(); r.words.add(file, text, false, true) }
+    r.words.add(file, extra, false, has_special(extra))
+    r.weigh(file)
+}
+
+/// Reads a question for the dense model.
+pub fn Reader.ask_direction(mut r: Reader, file: [u8], text: [u8], mut sum: Vec<i32>) {
+    r.words.clear()
+    r.words.add(file, text, true, has_special(text))
+    r.direction(file, mut sum)
+}
+
+/// Reads a question for the sparse model: each piece stands only for itself.
+pub fn Reader.ask(mut r: Reader, file: [u8], text: [u8]) -> Weights {
+    r.words.clear()
+    r.words.add(file, text, false, has_special(text))
+    r.pieces.clear()
+    r.words.ids(file, SPARSE_SLOTS, mut r.pieces)
+    r.pieces.sort()
+    let (own, _) = part(file, SPARSE_OWN)
+    let out = Weights { ids: [], values: [] }
+    let i = 0u64
+    while i < r.pieces.len() {
+        let id = r.pieces[i]
+        let from = i
+        while i < r.pieces.len() && r.pieces[i] == id { i = i + 1 }
+        let v = (i - from).to_f32().sqrt() * float(file, own + id.to_u64() * 4)
+        if v != 0.0 { out.ids.push(id); out.values.push(v) }
+    }
+    out
+}
+
+/// The pieces of a text for the dense model. Only the tests ask for them.
+pub fn Reader.dense_pieces(mut r: Reader, file: [u8], text: [u8]) -> Vec<u32> {
+    r.words.clear()
+    r.words.add(file, text, true, has_special(text))
+    r.pieces.clear()
+    r.words.ids(file, DENSE_SLOTS, mut r.pieces)
+    r.pieces.clone()
+}
+
+@inline
+priv fn float(file: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(file, at)) }
+
+/// The sum of the rows of all pieces. Only its direction means something.
+priv fn Reader.direction(mut r: Reader, file: [u8], mut out: Vec<i32>) {
+    r.pieces.clear()
+    r.words.ids(file, DENSE_SLOTS, mut r.pieces)
+    let (rows, _) = part(file, DENSE_ROWS)
+    for n in 0..WIDTH { out[n] = 0 }
+    let from = 0u64
+    while from < r.pieces.len() {
+        // 16 bits hold 256 of these numbers, so the sums are moved on after that many.
+        let to = if from + 256 < r.pieces.len() { from + 256 } else { r.pieces.len() }
+        let column = 0u64
+        while column < WIDTH {
+            let zero = std.simd.i16x16.splat(0)
+            let (a, b, c, d) = (zero, zero, zero, zero)
+            for id in r.pieces.view_of()[from..to] {
+                let at = rows + id.to_u64() * WIDTH + column
+                a = std.simd.i16x16.wrapping_add(a, std.simd.i16x16.widen_i8(std.simd.i8x16.load(file, at)))
+                b = std.simd.i16x16.wrapping_add(b, std.simd.i16x16.widen_i8(std.simd.i8x16.load(file, at + 16)))
+                c = std.simd.i16x16.wrapping_add(c, std.simd.i16x16.widen_i8(std.simd.i8x16.load(file, at + 32)))
+                d = std.simd.i16x16.wrapping_add(d, std.simd.i16x16.widen_i8(std.simd.i8x16.load(file, at + 48)))
+            }
+            for v in [a, b, c, d] {
+                for x in std.simd.i16x16.to_array(v) { out[column] = out[column] + x.to_i32(); column = column + 1 }
+            }
+        }
+        from = to
+    }
+}
+
+/// The weights of the text in `r.words`.
+priv fn Reader.weigh(mut r: Reader, file: [u8]) -> Weights {
+    r.pieces.clear()
+    r.words.ids(file, SPARSE_SLOTS, mut r.pieces)
+    let (starts, starts_end) = part(file, SPARSE_STARTS)
+    let (ids, _) = part(file, SPARSE_WORDS)
+    let (values, _) = part(file, SPARSE_VALUES)
+    let (own, _) = part(file, SPARSE_OWN)
+    if r.sum.is_empty() { r.sum = Vec.filled<f32>((starts_end - starts) / 4 - 1, 0.0) }
+    r.seen.clear()
+    let long = 0.0f32
+    for id in r.pieces {
+        long = long + float(file, own + id.to_u64() * 4)
+        let from = std.bytes.load_u32_le(file, starts + id.to_u64() * 4).to_u64()
+        let to = std.bytes.load_u32_le(file, starts + id.to_u64() * 4 + 4).to_u64()
+        for i in from..to {
+            let other = std.bytes.load_u32_le(file, ids + i * 4)
+            let v = float(file, values + i * 4)
+            let had = r.sum[other.to_u64()]
+            if had == 0.0 && v != 0.0 { r.seen.push(other) }
+            r.sum[other.to_u64()] = had + v
+        }
+    }
+    r.seen.sort()
+    let damp = (if long > 1.0 { long } else { 1.0f32 }).pow(LENGTH_POWER)
+    let out = Weights { ids: r.seen.clone(), values: Vec.with_capacity<f32>(r.seen.len()) }
+    for id in r.seen {
+        let w = r.sum[id.to_u64()].pow(POOL_POWER) * damp
+        out.values.push(w * (K1 + 1.0) / (w + K1))
+        r.sum[id.to_u64()] = 0.0
+    }
+    out
+}

@@ -1,0 +1,87 @@
+/// Answering coding agents, with the Model Context Protocol: one JSON message on each line of standard input and output.
+namespace scent
+
+priv const ABOUT_SCENT: str = "Finds code by what it does or what it is called. Use it before grep or reading files, then open the file at the lines it gives. Use grep only when you need every place of an exact text.";
+
+priv const TOOLS: str = r#"[{"name":"search","description":"Find the places in a folder that do something, by a description or a name. Gives path:first-last line and the code. Example: \"where are passwords checked\" or \"SessionStore\".","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What the code does, or its name. Not an error message."},"folder":{"type":"string","description":"The project folder. The current one if left out."},"count":{"type":"integer","description":"How many places (5)."},"lines":{"type":"integer","description":"Lines of code from each place (10). 0 for only the places."},"kind":{"type":"string","enum":["code","docs","config","all"],"description":"What to search (code)."}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"related","description":"Find code like the code at a place that search gave: other versions, callers or tests.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"The path, as search gave it."},"line":{"type":"integer"},"folder":{"type":"string","description":"The same folder as for search."},"count":{"type":"integer","description":"How many places (5)."},"lines":{"type":"integer","description":"Lines of code from each place (10)."},"kind":{"type":"string","enum":["code","docs","config","all"]}},"required":["path","line"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#;
+
+/// Reads messages until the agent goes away.
+pub fn serve() needs { World } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let seen = 0u64
+    loop {
+        let end = std.bytes.find_byte(input.view_of(), seen, input.len(), '\n')
+        if end == input.len() {
+            seen = end
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(input.view_range(0, end))
+        input.consume(end + 1)
+        seen = 0
+        let reply = respond(line)
+        if !reply.is_empty() { if !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$reply\n"))?) { return } }
+    }
+}
+
+/// The answer to one message, or nothing if it needs none.
+pub fn respond(line: str) -> str needs { World } {
+    if line.trim().is_empty() { return "" }
+    let m = std.json.decode<std.json.Value>(line) catch { _ => return problem("null", -32700, "That isn't JSON.") }
+    let method = text_in(m, "method") ?? ""
+    let id = std.json.encode(m.get("id") catch { _ => return "" })     // a notice, which has no answer
+    let params = m.get("params") catch { _ => std.json.Value.Null }
+    if method == "initialize" {
+        let version = text_in(params, "protocolVersion") ?? "2025-06-18"
+        return result(id, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"scent\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(ABOUT_SCENT)}}")
+    }
+    if method == "ping" { return result(id, "{}") }
+    if method == "tools/list" { return result(id, "{\"tools\":$TOOLS}") }
+    if method != "tools/call" { return problem(id, -32601, "scent has no method $method.") }
+
+    let name = text_in(params, "name") ?? ""
+    if name != "search" && name != "related" { return problem(id, -32602, "scent has no tool $name.") }
+    let text = ""
+    let wrong = false
+    try { text = call(name, params.get("arguments") catch { _ => std.json.Value.Null })? } catch {
+        Trouble { why } => { text = why; wrong = true }
+        std.sys.IoError { path, kind } => { text = "$path: $kind"; wrong = true }
+    }
+    if text.is_empty() { text = "Found nothing." }
+    result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$wrong}")
+}
+
+priv fn call(name: str, v: std.json.Value) -> str needs { World } fails { Trouble, std.sys.IoError } {
+    let ask = Ask { query: text_in(v, "query") ?? "", folder: text_in(v, "folder") ?? ".", count: number_in(v, "count", 5)?, lines: number_in(v, "lines", 10)?, what: .Code, json: false, related: name == "related" }
+    if ask.count == 0 { ask.count = 1 }
+    if ask.count > 100 { ask.count = 100 }
+    if ask.folder.is_empty() { ask.folder = "." }
+    match text_in(v, "kind") ?? "code" {
+        "code" => (),
+        "docs" => { ask.what = .Docs }
+        "config" => { ask.what = .Config }
+        "all" => { ask.what = .All }
+        k => fail Trouble { why: "kind is code, docs, config or all, not $k" },
+    }
+    if ask.related { ask.query = "${text_in(v, "path") ?? ""}:${number_in(v, "line", 0)?}" }
+    if ask.query.trim().is_empty() { fail Trouble { why: "query is missing" } }
+    answer(ask)?
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> {
+    let x = v.get(key) catch { _ => return .None }
+    if x is .Str { value } { .Some(value.clone()) } else { .None }
+}
+
+/// A number, which some agents send as text.
+priv fn number_in(v: std.json.Value, key: str, usual: u64) -> u64 fails { Trouble } {
+    let x = v.get(key) catch { _ => return usual }
+    let s = match x { .Number { value } => value.text.clone(), .Str { value } => value.clone(), _ => return usual }
+    std.num.parse_u64(s) catch { _ => fail Trouble { why: "$key must be a whole number, not $s" } }
+}
+
+priv fn result(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}" }
+
+priv fn problem(id: str, code: i64, why: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(why)}}}"
+}

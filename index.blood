@@ -1,0 +1,276 @@
+/// The index of a folder: one file, mapped into memory for a search. It holds no text, only where each piece is and what
+/// the two models make of it.
+namespace scent
+
+pub const INDEX: u32 = 0x31495353;   // "SSI1"
+
+// The parts, in the order of the file.
+pub const ABOUT: u64 = 0;            // the stamp of the models, then the folder
+pub const PATH_ENDS: u64 = 1;        // where each path ends in
+pub const PATHS: u64 = 2;
+pub const FILES: u64 = 3;            // u64 time, u64 size, u32 first piece, u32 number of pieces
+pub const PIECES: u64 = 4;           // u32 file, start, end, line, last line
+pub const ROWS: u64 = 5;             // 256 i8 for each piece: its direction
+pub const LENGTHS: u64 = 6;          // f32: 1 / the length of the row
+pub const POST_STARTS: u64 = 7;      // where the pieces with each word start, and one more
+pub const POSTS: u64 = 8;            // u32: the piece * 256 + how much the word weighs there
+pub const INDEX_PARTS: u64 = 9;
+
+/// The largest weight there is: K1 + 1.
+priv const HEAVIEST: f32 = 1.2;
+
+@derive(Copy)
+priv struct FileRow { time: u64, size: u64, first: u32, count: u32 }
+
+/// What is made of a few files, by one thread.
+priv struct Batch { counts: Vec<u32>, pieces: Vec<Piece>, rows: std.bytes.Bytes, lengths: Vec<f32>, words: Vec<u32>, weights: Vec<u8>, word_ends: Vec<u32> }
+
+priv const NONE32: u32 = 0xFFFFFFFF;
+
+/// The path of file `n`.
+pub fn path_of(ix: [u8], n: u32) -> [u8] from { ix } {
+    let (ends, _) = part(ix, PATH_ENDS)
+    let (paths, _) = part(ix, PATHS)
+    let from = if n == 0 { 0u64 } else { std.bytes.load_u32_le(ix, ends + (n - 1).to_u64() * 4).to_u64() }
+    ix[paths + from..paths + std.bytes.load_u32_le(ix, ends + n.to_u64() * 4).to_u64()]
+}
+
+pub fn count_files(ix: [u8]) -> u32 { let (a, b) = part(ix, PATH_ENDS); ((b - a) / 4).to_u32() }
+
+pub fn count_pieces(ix: [u8]) -> u32 { let (a, b) = part(ix, LENGTHS); ((b - a) / 4).to_u32() }
+
+priv fn file_row(ix: [u8], n: u32) -> FileRow {
+    let at = part(ix, FILES).0 + n.to_u64() * 24
+    FileRow { time: std.bytes.load_u64_le(ix, at), size: std.bytes.load_u64_le(ix, at + 8), first: std.bytes.load_u32_le(ix, at + 16), count: std.bytes.load_u32_le(ix, at + 20) }
+}
+
+pub fn file_of(ix: [u8], piece: u32) -> u32 { std.bytes.load_u32_le(ix, part(ix, PIECES).0 + piece.to_u64() * 20) }
+
+pub fn piece_of(ix: [u8], piece: u32) -> Piece {
+    let at = part(ix, PIECES).0 + piece.to_u64() * 20
+    Piece { start: std.bytes.load_u32_le(ix, at + 4), end: std.bytes.load_u32_le(ix, at + 8), line: std.bytes.load_u32_le(ix, at + 12), last_line: std.bytes.load_u32_le(ix, at + 16) }
+}
+
+/// The first piece of a file and the one after its last.
+pub fn pieces_of(ix: [u8], file: u32) -> (u32, u32) { let f = file_row(ix, file); (f.first, f.first + f.count) }
+
+/// What an index starts with: which models made it, and for which folder.
+priv fn about(model: [u8], root: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(std.bytes.load_u32_le(model, part(model, STAMP).0))
+    b.push_str(root)
+    b
+}
+
+/// Is this an index of `root` made with these models?
+pub fn is_index(ix: [u8], model: [u8], root: str) -> bool {
+    if !is_parts(ix, INDEX, INDEX_PARTS) { return false }
+    let (a, b) = part(ix, ABOUT)
+    std.bytes.eq(ix[a..b], about(model, root).view_of())
+}
+
+/// Brings an index up to date. `old` is the last one, or nothing. If no file has changed, the answer is `None`.
+pub fn update(model: [u8], root: str, found: Vec<Found>, old: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Which files are as they were? Both lists are in order.
+    let was: Vec<u32> = Vec.with_capacity<u32>(found.len())
+    let changed: Vec<u32> = []
+    let old_files = if old.len == 0 { 0u32 } else { count_files(old) }
+    let o = 0u32
+    for i in 0..found.len() {
+        let path: [u8] = found[i].path
+        while o < old_files && std.bytes.cmp(path_of(old, o), path) is .Less { o = o + 1 }
+        if o < old_files && std.bytes.eq(path_of(old, o), path) {
+            let f = file_row(old, o)
+            if f.time == found[i].time && f.size == found[i].size { was.push(o); o = o + 1; continue }
+        }
+        was.push(NONE32)
+        changed.push(i.to_u32())
+    }
+    if old.len > 0 && changed.is_empty() && old_files.to_u64() == found.len() { return .None }
+
+    // Files are shared out in small batches of about the same size.
+    let batches: Vec<Vec<u32>> = []
+    let size = 0u64
+    for i in changed {
+        if batches.is_empty() || size > 40000 { batches.push([]); size = 0 }
+        let last = batches.len() - 1
+        batches[last].push(i)
+        size = size + found[i.to_u64()].size + 2000
+    }
+    let done = std.tasks.par_map_dynamic(batches.view_of(), 1, |b: Vec<u32>| -> Batch { read_batch(model, root, found, b) })
+
+    // Number the pieces, in the order of the files.
+    let files = std.bytes.Bytes.with_capacity(found.len() * 24)
+    let pieces = std.bytes.Bytes.new()
+    let ends = std.bytes.Bytes.with_capacity(found.len() * 4)
+    let paths = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.new()
+    let lengths = std.bytes.Bytes.new()
+    let old_pieces = if old.len == 0 { 0u32 } else { count_pieces(old) }
+    let moved: Vec<u32> = Vec.filled<u32>(old_pieces.to_u64(), NONE32)
+    let starts: Vec<Vec<u32>> = []       // the first new number of each file in a batch
+    for _ in done { starts.push([]) }
+    let next = 0u32
+    let batch = 0u64
+    let place = 0u64                     // the file in the batch,
+    let piece = 0u64                     // and the piece in it
+    for i in 0..found.len() {
+        paths.push_str(found[i].path)
+        ends.push_u32_le(paths.len().to_u32())
+        files.push_u64_le(found[i].time)
+        files.push_u64_le(found[i].size)
+        files.push_u32_le(next)
+        if was[i] != NONE32 {
+            let f = file_row(old, was[i])
+            files.push_u32_le(f.count)
+            for n in f.first..f.first + f.count {
+                add_piece(mut pieces, i.to_u32(), piece_of(old, n))
+                moved[n.to_u64()] = next + n - f.first
+            }
+            let (r, _) = part(old, ROWS)
+            rows.push_bytes(old[r + f.first.to_u64() * WIDTH..r + (f.first + f.count).to_u64() * WIDTH])
+            let (l, _) = part(old, LENGTHS)
+            lengths.push_bytes(old[l + f.first.to_u64() * 4..l + (f.first + f.count).to_u64() * 4])
+            next = next + f.count
+            continue
+        }
+        if place == done[batch].counts.len() { batch = batch + 1; place = 0; piece = 0 }
+        let count = done[batch].counts[place]
+        files.push_u32_le(count)
+        starts[batch].push(next)
+        for n in piece..piece + count.to_u64() {
+            add_piece(mut pieces, i.to_u32(), done[batch].pieces[n])
+            lengths.push_u32_le(done[batch].lengths[n].to_bits())
+        }
+        rows.push_bytes(done[batch].rows.view_range(piece * WIDTH, (piece + count.to_u64()) * WIDTH))
+        place = place + 1
+        piece = piece + count.to_u64()
+        next = next + count
+    }
+
+    // Sort by word: count, then fill.
+    let (s0, s1) = part(model, SPARSE_OWN)
+    let words = (s1 - s0) / 4
+    let at: Vec<u32> = Vec.filled<u32>(words + 1, 0)
+    if old.len > 0 { each_post(old, words) { w, p => if moved[(p >> 8).to_u64()] != NONE32 { at[w + 1] = at[w + 1] + 1 } } }
+    for b in done { for w in b.words { at[w.to_u64() + 1] = at[w.to_u64() + 1] + 1 } }
+    for w in 0..words { at[w + 1] = at[w + 1] + at[w] }
+    let post_starts = std.bytes.Bytes.with_capacity(words * 4 + 4)
+    for x in at { post_starts.push_u32_le(x) }
+    let posts = std.bytes.Bytes.zeroed(at[words].to_u64() * 4)
+    if old.len > 0 {
+        each_post(old, words) { w, p =>
+            let to = moved[(p >> 8).to_u64()]
+            if to != NONE32 { posts.put_u32_le(at[w].to_u64() * 4, to << 8 | p & 255); at[w] = at[w] + 1 }
+        }
+    }
+    for b in 0..done.len() {
+        let n = 0u64                     // the piece in the batch
+        let from = 0u64
+        for f in 0..starts[b].len() {
+            for k in 0..done[b].counts[f] {
+                let to = done[b].word_ends[n].to_u64()
+                for j in from..to {
+                    let w = done[b].words[j].to_u64()
+                    posts.put_u32_le(at[w].to_u64() * 4, starts[b][f] + k << 8 | done[b].weights[j].to_u32())
+                    at[w] = at[w] + 1
+                }
+                from = to
+                n = n + 1
+            }
+        }
+    }
+    .Some(join(INDEX, [about(model, root), ends, paths, files, pieces, rows, lengths, post_starts, posts]))
+}
+
+priv fn add_piece(mut out: std.bytes.Bytes, file: u32, p: Piece) {
+    out.push_u32_le(file)
+    out.push_u32_le(p.start)
+    out.push_u32_le(p.end)
+    out.push_u32_le(p.line)
+    out.push_u32_le(p.last_line)
+}
+
+priv fn each_post(ix: [u8], words: u64, f: |u64, u32| -> ()) {
+    let (starts, _) = part(ix, POST_STARTS)
+    let (posts, _) = part(ix, POSTS)
+    for w in 0..words {
+        for i in std.bytes.load_u32_le(ix, starts + w * 4)..std.bytes.load_u32_le(ix, starts + w * 4 + 4) {
+            f(w, std.bytes.load_u32_le(ix, posts + i.to_u64() * 4))
+        }
+    }
+}
+
+priv fn read_batch(model: [u8], root: str, found: Vec<Found>, files: Vec<u32>) -> Batch needs { std.sys.Fs } {
+    let r = Reader.new()
+    let out = Batch { counts: [], pieces: [], rows: std.bytes.Bytes.new(), lengths: [], words: [], weights: [], word_ends: [] }
+    let row = Vec.filled<i32>(WIDTH, 0)
+    for i in files {
+        let path = found[i.to_u64()].path.clone()
+        let text = read_file("$root/$path")
+        let pieces = cut(text.view_of())
+        let extra = path_words(path)
+        for p in pieces {
+            let w = r.read(model, text.view_range(p.start.to_u64(), p.end.to_u64()), extra, mut row)
+            out.lengths.push(add_row(row, mut out.rows))
+            for n in 0..w.ids.len() {
+                let x = (w.values[n] * 255.0 / HEAVIEST).round()
+                if x < 1.0 { continue }
+                out.words.push(w.ids[n])
+                out.weights.push((if x > 255.0 { 255.0f32 } else { x }).to_u8())
+            }
+            out.word_ends.push(out.words.len().to_u32())
+            out.pieces.push(p)
+        }
+        out.counts.push(pieces.len().to_u32())
+    }
+    out
+}
+
+/// What the sparse model reads after a piece, so that a search for a file's name finds the file: the name three times,
+/// and the last three folders.
+priv fn path_words(path: str) -> std.bytes.Bytes {
+    let (folder, name) = split_path(path)
+    let b = std.bytes.Bytes.new()
+    for _ in 0..3 { b.push_byte(' '); b.push_bytes(stem_of(name)) }
+    let from = folder.len
+    let folders = 0u64
+    while from > 0 {
+        if folder[from - 1] == '/' { folders = folders + 1; if folders == 3 { break } }
+        from = from - 1
+    }
+    b.push_byte(' ')
+    for x in folder[from..] { b.push_byte(if x == '/' { ' ' } else { x }) }
+    b
+}
+
+/// The folder of a path without the last `/`, and the name.
+pub fn split_path(path: [u8]) -> ([u8], [u8]) from { path } {
+    let i = path.len
+    while i > 0 && path[i - 1] != '/' { i = i - 1 }
+    (path[0..if i == 0 { 0 } else { i - 1 }], path[i..])
+}
+
+/// A name without its ending.
+pub fn stem_of(name: [u8]) -> [u8] from { name } {
+    let i = name.len
+    while i > 1 { i = i - 1; if name[i] == '.' { return name[0..if i + 1 == name.len { name.len } else { i }] } }
+    name
+}
+
+/// Adds a row of numbers as bytes, and gives 1 / its length.
+pub fn add_row(row: Vec<i32>, mut out: std.bytes.Bytes) -> f32 {
+    let xs: [i32] = row.view_of()[0..256]
+    let most = 1i32
+    for x in xs { let a = if x < 0 { 0 - x } else { x }; if a > most { most = a } }
+    let scale = 127.0 / most.to_f32()
+    let long = 0i32
+    let bytes: [u8; 256] = [0; 256]
+    for n in 0..256u64 {
+        let v = (xs[n].to_f32() * scale + if xs[n] < 0 { -0.5f32 } else { 0.5 }).to_i32()
+        bytes[n] = (v & 255).to_u8()
+        long = long + v * v
+    }
+    out.push_bytes(bytes)
+    if long == 0 { 0.0 } else { 1.0 / long.to_f32().sqrt() }
+}

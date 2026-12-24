@@ -1,0 +1,8 @@
+/// scent: code search for coding agents.
+Package {
+    name: "scent"
+    version: "0.1.0"
+    entry: "scent.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+}

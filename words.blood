@@ -1,0 +1,142 @@
+/// Cutting text into the pieces the models know, exactly as their own tokenizer does.
+namespace scent
+
+pub const HASH_START: u32 = 2166136261;
+
+/// FNV-1a, continued from `h`, so that the hash of `##` and a piece needs no joined text.
+@inline @overflow(wrap)
+pub fn hash(h: u32, d: [u8]) -> u32 { let x = h; for b in d { x = (x ^ b.to_u32()) * 16777619 }; x }
+
+@inline @overflow(wrap)
+priv fn hash_byte(h: u32, b: u8) -> u32 { (h ^ b.to_u32()) * 16777619 }
+
+/// Text in lower case and without accents, cut at spaces and around punctuation.
+pub struct Words {
+    text: std.bytes.Bytes
+    /// Where each word ends. [`SPECIAL`] and an id stands for a word such as `[SEP]`, which the dense model knows as is.
+    ends: Vec<u32>
+}
+
+priv const SPECIAL: u32 = 0xF0000000;
+priv const SPECIALS: [str; 4] = ["[PAD]", "[UNK]", "[CLS]", "[SEP]"];
+
+pub fn Words.new() -> Words { Words { text: std.bytes.Bytes.with_capacity(2048), ends: Vec.with_capacity<u32>(512) } }
+
+/// Does the text hold a word that the two models treat differently?
+pub fn has_special(text: [u8]) -> bool {
+    let at = 0u64
+    loop {
+        at = std.bytes.find_byte(text, at, text.len, '[')
+        if at + 5 > text.len { return false }
+        for s in SPECIALS { if std.bytes.eq(text[at..at + 5], s) { return true } }
+        at = at + 1
+    }
+}
+
+pub fn Words.clear(mut w: Words) { w.text.clear(); w.ends.clear() }
+
+/// Adds the words of `text`. With `special`, words such as `[SEP]` count as one, for the dense model all four and
+/// for the sparse model only `[UNK]`.
+pub fn Words.add(mut w: Words, file: [u8], text: [u8], dense: bool, special: bool) {
+    let (pages, _) = part(file, LETTER_PAGES)
+    let (texts, _) = part(file, LETTER_TEXTS)
+    let (bytes, _) = part(file, LETTER_BYTES)
+    let start = w.text.len()   // of the word being written
+    let i = 0u64
+    while i < text.len {
+        let b = text[i]
+        if b < 128 {
+            i = i + 1
+            if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { w.text.push_byte(b) }
+            else if b >= 'A' && b <= 'Z' { w.text.push_byte(b + 32) }
+            else if b == ' ' || b == '\n' || b == '\t' || b == '\r' { w.cut(mut start) }
+            else if b < 32 || b == 127 { }
+            else {
+                w.cut(mut start)
+                if special && b == '[' && i + 4 <= text.len {
+                    let found = 4u64
+                    for n in 0..4 { if std.bytes.eq(text[i - 1..i + 4], SPECIALS[n]) && (dense || n == 1) { found = n } }
+                    if found < 4 { w.ends.push(SPECIAL + found.to_u32()); i = i + 4; continue }
+                }
+                w.text.push_byte(b)
+                w.cut(mut start)
+            }
+            continue
+        }
+        let more = if b >= 0xF0 { 3u64 } else if b >= 0xE0 { 2u64 } else { 1u64 }
+        if b < 0xC0 || i + more >= text.len { i = i + 1; continue }   // not UTF-8
+        let c = b.to_u32() & (0x3F >> more.to_u32())
+        for n in 1..more + 1 { c = c << 6 | (text[i + n] & 63).to_u32() }
+        let from = i
+        i = i + more + 1
+        if c >= 0x110000 { continue }
+        let page = std.bytes.load_u16_le(file, pages + (c >> 8).to_u64() * 2).to_u64()
+        let to = std.bytes.load_u32_le(file, texts + (page * 256 + (c & 255).to_u64()) * 4).to_u64()
+        if to == 0 { w.text.push_bytes(text[from..i]); continue }
+        let at = bytes + to
+        for x in file[at..at + file[at - 1].to_u64()] { if x == ' ' { w.cut(mut start) } else { w.text.push_byte(x) } }
+    }
+    w.cut(mut start)
+}
+
+@inline
+priv fn Words.cut(mut w: Words, mut start: u64) {
+    if w.text.len() > start { start = w.text.len(); w.ends.push(start.to_u32()) }
+}
+
+/// Appends the ids of the pieces of all words. `slots` is the first of a model's three parts for its words.
+/// A word with an unknown piece is left out, as in the models.
+pub fn Words.ids(w: Words, file: [u8], slots: u64, mut out: Vec<u32>) {
+    let (table, table_end) = part(file, slots)
+    let (ends, ends_end) = part(file, slots + 1)
+    let (bytes, _) = part(file, slots + 2)
+    let v = Vocabulary { table, mask: ((table_end - table) / 4 - 1).to_u32(), ends, bytes, count: ((ends_end - ends) / 4 - 1).to_u32() }
+    let inner = hash(HASH_START, "##")
+    let text = w.text.view_of()
+    let hashes: [u32; 512] = [0; 512]
+    let from = 0u64
+    for end in w.ends {
+        if end >= SPECIAL { if end != SPECIAL + 1 { out.push(end - SPECIAL) }; continue }
+        let to = end.to_u64()
+        let word = text[from..to]
+        from = to
+        if word.len > 100 && letters_in(word) > 100 { continue }
+        let kept = out.len()
+        let at = 0u64
+        while at < word.len {
+            // The longest piece that is known. All its beginnings are hashed on the way.
+            let h = if at == 0 { HASH_START } else { inner }
+            for n in at..word.len { h = hash_byte(h, word[n]); hashes[n] = h }
+            let n = word.len
+            let id = 0u32
+            while n > at {
+                id = v.find(file, hashes[n - 1], word[at..n], at > 0)
+                if id != 0 { break }
+                n = n - 1
+            }
+            if id == 0 { out.truncate(kept); break }
+            out.push(id - 1)
+            at = n
+        }
+    }
+}
+
+priv fn letters_in(d: [u8]) -> u64 { let n = 0u64; for b in d { if b & 0xC0 != 0x80 { n = n + 1 } }; n }
+
+@derive(Copy)
+priv struct Vocabulary { table: u64, mask: u32, ends: u64, bytes: u64, count: u32 }
+
+/// 1 + the id of a piece, or 0.
+@inline
+priv fn Vocabulary.find(v: Vocabulary, file: [u8], h: u32, piece: [u8], is_inner: bool) -> u32 {
+    let slot = h & v.mask
+    loop {
+        let id = std.bytes.load_u32_le(file, v.table + slot.to_u64() * 4)
+        if id == 0 { return 0 }
+        let a = std.bytes.load_u32_le(file, v.ends + (id - 1).to_u64() * 4).to_u64() + v.bytes
+        let b = std.bytes.load_u32_le(file, v.ends + id.to_u64() * 4).to_u64() + v.bytes
+        if is_inner { if b - a == piece.len + 2 && file[a] == '#' && file[a + 1] == '#' && file[a + 2..b] == piece { return id } }
+        else if b - a == piece.len && file[a..b] == piece { return id }
+        slot = (slot + 1) & v.mask
+    }
+}

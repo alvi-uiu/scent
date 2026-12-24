@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/lib/llvm-18/bin/clang" >> "$GITHUB_ENV"
+      - name: Install Blood
+        run: |
+          curl -fsSL -o blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.21/tools/install/install.sh
+          sh blood-install.sh --version 0.0.21
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build scent.main --release -o build/scent
+      - run: tools/get_model.sh build/scent build/model
+      - name: The models give the same as the originals
+        run: python3 tools/compare.py build/scent build/model
+      - run: python3 tests/test_cli.py build/scent build/model
+        if: ${{ !cancelled() }}
+      - name: An updated index equals a new one
+        if: ${{ !cancelled() }}
+        run: python3 tests/test_update.py build/scent build/model . 60

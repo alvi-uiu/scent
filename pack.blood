@@ -1,0 +1,243 @@
+/// The model file. `scent` makes it once from the files the models are published as, and then only maps it into memory,
+/// so that a search starts at once.
+///
+/// It is a head of little-endian `u32`s, [`MAGIC`] and then an offset for each part, and the parts themselves.
+namespace scent
+
+pub const MAGIC: u32 = 0x31544353;   // "SCT1"
+
+// The parts, in the order of the file.
+pub const LETTER_PAGES: u64 = 0;     // u16 for each 256 characters: which page of LETTER_TEXTS, or 0
+pub const LETTER_TEXTS: u64 = 1;     // pages of 256 u32: 0 for a character that stays, or 1 + a place in LETTER_BYTES
+pub const LETTER_BYTES: u64 = 2;     // a length and that many bytes
+pub const DENSE_SLOTS: u64 = 3;      // the dense model's words: a hash table of 1 + id,
+pub const DENSE_ENDS: u64 = 4;       // where each word ends in
+pub const DENSE_BYTES: u64 = 5;
+pub const DENSE_ROWS: u64 = 6;       // 256 i8 for each word
+pub const SPARSE_SLOTS: u64 = 7;
+pub const SPARSE_ENDS: u64 = 8;
+pub const SPARSE_BYTES: u64 = 9;
+pub const SPARSE_STARTS: u64 = 10;   // where the code of each word starts, and one more
+pub const SPARSE_WORDS: u64 = 11;    // u32: the words in a code
+pub const SPARSE_VALUES: u64 = 12;   // f32: their values
+pub const SPARSE_OWN: u64 = 13;      // f32: the value of each word in its own code
+pub const STAMP: u64 = 14;           // a hash of all of these, by which an index knows its models
+pub const PARTS: u64 = 15;
+
+pub struct NotAModel { why: str }
+
+/// Where part `n` starts and ends.
+@inline
+pub fn part(file: [u8], n: u64) -> (u64, u64) {
+    (std.bytes.load_u32_le(file, 4 + n * 4).to_u64(), std.bytes.load_u32_le(file, 8 + n * 4).to_u64())
+}
+
+/// Checks the head, so that a damaged or older file is made again and never read wrongly.
+pub fn is_parts(file: [u8], magic: u32, parts: u64) -> bool {
+    let head = 8 + parts * 4
+    if file.len < head || std.bytes.load_u32_le(file, 0) != magic { return false }
+    let last = head
+    for n in 0..parts + 1 {
+        let at = std.bytes.load_u32_le(file, 4 + n * 4).to_u64()
+        if at < last || at > file.len { return false }
+        last = at
+    }
+    last == file.len
+}
+
+/// Joins parts into a file.
+pub fn join(magic: u32, parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let size = 8 + parts.len() * 4
+    let all = size
+    for p in parts { all = all + p.len() }
+    let out = std.bytes.Bytes.with_capacity(all)
+    out.push_u32_le(magic)
+    for p in parts { out.push_u32_le(size.to_u32()); size = size + p.len() }
+    out.push_u32_le(size.to_u32())
+    for p in parts { out.push_bytes(p.view_of()) }
+    out
+}
+
+/// Makes the model file from the dense and the sparse model's `model.safetensors` and `tokenizer.json`.
+pub fn pack(dense: [u8], dense_words: str, sparse: [u8], sparse_words: str) -> std.bytes.Bytes fails { NotAModel } {
+    let parts: Vec<std.bytes.Bytes> = []
+    letters(mut parts)
+    let words = vocabulary(dense_words, mut parts)?
+    let rows = tensor(dense, "embeddings", "I8")?
+    if rows.len != words * 256 { fail NotAModel { why: "the dense model has another size than its words" } }
+    parts.push(copy_of(rows))
+    let words = vocabulary(sparse_words, mut parts)?
+    codes(sparse, words, mut parts)?
+
+    let h = HASH_START
+    for p in parts { h = hash(h, p.view_of()) }
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_u32_le(h)
+    parts.push(stamp)
+    join(MAGIC, parts)
+}
+
+priv fn copy_of(d: [u8]) -> std.bytes.Bytes { let b = std.bytes.Bytes.with_capacity(d.len); b.push_bytes(d); b }
+
+/// The bytes of one table in a safetensors file.
+priv fn tensor(file: [u8], name: str, kind: str) -> [u8] from { file } fails { NotAModel } {
+    if file.len < 8 { fail NotAModel { why: "a model file is too short" } }
+    let head = std.bytes.load_u32_le(file, 0).to_u64()
+    if std.bytes.load_u32_le(file, 4) != 0 || head > file.len - 8 { fail NotAModel { why: "a model file is damaged" } }
+    let text = std.text.from_utf8_lossy(file[8..8 + head])
+    let from = 0u64
+    let to = 0u64
+    let v = std.json.decode<std.json.Value>(text) catch { _ => fail NotAModel { why: "a model file is damaged" } }
+    let t = v.get(name) catch { _ => fail NotAModel { why: "a model file has no $name" } }
+    let made_of = t.get("dtype") catch { _ => std.json.Value.Null }
+    let same = if made_of is .Str { value } { value == kind } else { false }
+    if !same { fail NotAModel { why: "$name is not $kind" } }
+    let place = t.get("data_offsets") catch { _ => std.json.Value.Null }
+    if place is .List { items } { if items.len() == 2 { from = number(items[0]); to = number(items[1]) } }
+    if from > to || to > file.len - 8 - head { fail NotAModel { why: "$name is damaged" } }
+    file[8 + head + from..8 + head + to]
+}
+
+/// A whole number, or one that is too large for anything here.
+priv fn number(v: std.json.Value) -> u64 { if v is .Number { value } { std.num.parse_u64(value.text) catch { _ => NONE } } else { NONE } }
+priv const NONE: u64 = 0xFFFFFFFFFFFF;
+
+/// Adds the words of a `tokenizer.json`, and gives their number.
+priv fn vocabulary(text: str, mut parts: Vec<std.bytes.Bytes>) -> u64 fails { NotAModel } {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => fail NotAModel { why: "a tokenizer is damaged" } }
+    let model = v.get("model") catch { _ => fail NotAModel { why: "a tokenizer has no model" } }
+    let words: Vec<str> = []
+    let vocab = model.get("vocab") catch { _ => std.json.Value.Null }
+    if vocab is .Object { keys, values } {
+        words = Vec.filled<str>(keys.len(), "")
+        for i in 0..keys.len() {
+            let id = number(values[i])
+            if id >= keys.len() { fail NotAModel { why: "a tokenizer has a word out of range" } }
+            words[id] = keys[i].clone()
+        }
+    }
+    if words.is_empty() { fail NotAModel { why: "a tokenizer has no words" } }
+
+    let size = 1u64
+    while size < words.len() * 2 { size = size * 2 }
+    let slots = std.bytes.Bytes.zeroed(size * 4)
+    let ends = std.bytes.Bytes.with_capacity(words.len() * 4 + 4)
+    let bytes = std.bytes.Bytes.with_capacity(words.len() * 9)
+    ends.push_u32_le(0)
+    for id in 0..words.len() {
+        bytes.push_str(words[id])
+        ends.push_u32_le(bytes.len().to_u32())
+        let at = hash(HASH_START, words[id]).to_u64() & (size - 1)
+        while std.bytes.load_u32_le(slots.view_of(), at * 4) != 0 { at = (at + 1) & (size - 1) }
+        slots.put_u32_le(at * 4, (id + 1).to_u32())
+    }
+    parts.push(slots)
+    parts.push(ends)
+    parts.push(bytes)
+    words.len()
+}
+
+/// Adds the sparse model's codes.
+priv fn codes(file: [u8], words: u64, mut parts: Vec<std.bytes.Bytes>) fails { NotAModel } {
+    let starts64 = tensor(file, "embeddings.indptr", "I64")?
+    let ids = tensor(file, "embeddings.indices", "I32")?
+    let values = tensor(file, "embeddings.data", "F32")?
+    if starts64.len != (words + 1) * 8 || ids.len != values.len { fail NotAModel { why: "the sparse model has another size than its words" } }
+    let starts = std.bytes.Bytes.with_capacity(words * 4 + 4)
+    let own = std.bytes.Bytes.zeroed(words * 4)
+    let last = 0u64
+    for w in 0..words + 1 {
+        let at = std.bytes.load_u32_le(starts64, w * 8).to_u64()
+        if at < last || at * 4 > ids.len { fail NotAModel { why: "the sparse model is damaged" } }
+        if w > 0 {
+            for i in last..at {
+                let id = std.bytes.load_u32_le(ids, i * 4).to_u64()
+                if id >= words { fail NotAModel { why: "the sparse model has a word out of range" } }
+                if id == w - 1 { own.put_u32_le(id * 4, std.bytes.load_u32_le(values, i * 4)) }
+            }
+        }
+        starts.push_u32_le(at.to_u32())
+        last = at
+    }
+    parts.push(starts)
+    parts.push(copy_of(ids))
+    parts.push(copy_of(values))
+    parts.push(own)
+}
+
+/// Adds the table of [`LETTERS`].
+priv fn letters(mut parts: Vec<std.bytes.Bytes>) {
+    let page_of = Vec.filled<u32>(0x1100, 0)
+    let texts: Vec<u32> = Vec.filled<u32>(256, 0)
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    let first = 128u64
+    for entry in LETTERS.split_whitespace() {
+        let b: [u8] = entry
+        let i = 0u64
+        let gap = hex(b, mut i)
+        let more = 0u64
+        let step = 1u64
+        if b[i] == ',' {
+            i = i + 1
+            more = hex(b, mut i)
+            step = (b[i + 1] - '0').to_u64()
+            i = i + 2
+        }
+        first = first + gap
+        for n in 0..more + 1 {
+            let c = (first + n * step).to_u32()
+            let start = bytes.len()
+            bytes.push_byte(0)
+            meaning(c, b[i..], mut bytes)
+            bytes.set(start, (bytes.len() - start - 1).to_u8())
+            let page = (c >> 8).to_u64()
+            if page_of[page] == 0 {
+                page_of[page] = (texts.len() / 256).to_u32()
+                for _ in 0..256 { texts.push(0) }
+            }
+            texts[page_of[page].to_u64() * 256 + (c & 255).to_u64()] = (start + 1).to_u32()
+        }
+    }
+    let p = std.bytes.Bytes.with_capacity(page_of.len() * 2)
+    for x in page_of { p.push_u16_le(x.to_u16()) }
+    let t = std.bytes.Bytes.with_capacity(texts.len() * 4)
+    for x in texts { t.push_u32_le(x) }
+    parts.push(p)
+    parts.push(t)
+    parts.push(bytes)
+}
+
+priv fn hex(b: [u8], mut i: u64) -> u64 {
+    let n = 0u64
+    while i < b.len {
+        let d = if b[i] >= '0' && b[i] <= '9' { b[i] - '0' } else if b[i] >= 'a' && b[i] <= 'f' { b[i] - 'a' + 10 } else { return n }
+        n = n * 16 + d.to_u64()
+        i = i + 1
+    }
+    n
+}
+
+/// Writes what character `c` becomes. The kinds are explained in letters.blood.
+priv fn meaning(c: u32, kind: [u8], mut out: std.bytes.Bytes) {
+    if kind[0] == '_' { out.push_byte(' ') }
+    else if kind[0] == '|' { out.push_byte(' '); push_char(c, mut out); out.push_byte(' ') }
+    else if kind[0] == '=' { for x in kind[1..] { out.push_byte(if x == '_' { ' ' } else { x }) } }
+    else if kind[0] == 'h' {
+        let i = c - 0xAC00
+        push_char(0x1100 + i / 588, mut out)
+        push_char(0x1161 + i % 588 / 28, mut out)
+        if i % 28 != 0 { push_char(0x11A7 + i % 28, mut out) }
+    }
+    else if kind.len > 1 {
+        let n = 0u32
+        for x in kind[1..] { n = n * 10 + (x - '0').to_u32() }
+        push_char(if kind[0] == '+' { c + n } else { c - n }, mut out)
+    }
+}
+
+priv fn push_char(c: u32, mut out: std.bytes.Bytes) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xC0 | c >> 6).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) }
+    else if c < 0x10000 { out.push_byte((0xE0 | c >> 12).to_u8()); out.push_byte((0x80 | c >> 6 & 63).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) }
+    else { out.push_byte((0xF0 | c >> 18).to_u8()); out.push_byte((0x80 | c >> 12 & 63).to_u8()); out.push_byte((0x80 | c >> 6 & 63).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) }
+}

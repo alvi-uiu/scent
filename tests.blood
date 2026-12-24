@@ -1,0 +1,101 @@
+namespace scent
+
+priv fn texts_of(t: [u8]) -> Vec<str> { let out: Vec<str> = []; for p in cut(t) { out.push(std.text.from_utf8_lossy(t[p.start.to_u64()..p.end.to_u64()])) }; out }
+
+priv fn lines(count: u64, line: str) -> str { let s = ""; for _ in 0..count { s.push(line) }; s }
+
+test "a short file stays whole and a blank one gives nothing" {
+    assert texts_of("a\nb\n") == ["a\nb\n"]
+    assert texts_of("a") == ["a"]
+    assert cut("").is_empty()
+    assert cut(" \n\t\n").is_empty()
+}
+
+test "a file is cut before a function, with the comment above it" {
+    let body = lines(18, "    step the counter once more\n")
+    let got = texts_of("fn a() {\n$body}\n\n// about b\nfn b() {\n$body}\n")
+    assert got.len() == 2
+    assert got[1].starts_with("// about b\nfn b()")
+}
+
+test "the pieces hold every byte that isn't blank, and know their lines" {
+    let t = "x = 1\n${lines(200, "  y = [1, 2, 3]\n")}z\n"
+    let ps = cut(t)
+    let at = 0u32
+    let line = 1u32
+    for p in ps {
+        assert p.start == at && p.line == line && p.end - p.start <= PIECE.to_u32()
+        at = p.end
+        line = p.last_line + 1
+    }
+    assert at.to_u64() == t.len && line == 203
+}
+
+test "a very long line is cut between characters" {
+    let ps = cut(lines(4000, "é"))
+    assert ps.len() > 1
+    for p in ps { assert p.start % 2 == 0 && p.line == 1 && p.last_line == 1 }
+}
+
+test "names are told from questions" {
+    for q in ["Client", "my_func", "_x", "Sinatra::Base", "a.b", "getName", "std::vec", "App\\Models\\User", "p->next"] { assert is_symbol(q) }
+    for q in ["session", "", "where is it", "2fa", "a.", "a..b", "Client()", "a b_c"] { assert !is_symbol(q) }
+}
+
+test "definitions are found" {
+    assert defines("class Client:", "Client")
+    assert defines("pub  struct\tClient<T> {", "Client")
+    assert defines("defmodule Phoenix.Router do", "Router")
+    assert defines("x\ndef Client", "Client")
+    assert defines("create table Users (", "users")
+    assert defines("CREATE TABLE users(", "Users")
+    assert !defines("class MyClient:", "Client")
+    assert !defines("class Clients:", "Client")
+    assert !defines("subclass Client:", "Client")
+    assert !defines("return Client", "Client")
+    assert !defines("class\n", "")
+}
+
+test "names are taken apart" {
+    let parts: Vec<std.bytes.Bytes> = []
+    name_parts("getHTTPResponse2", mut parts)
+    name_parts("my_func", mut parts)
+    let got: Vec<str> = []
+    for p in parts { got.push(std.text.from_utf8_lossy(p.view_of())) }
+    assert got == ["gethttpresponse2", "get", "http", "response", "2", "my_func", "my", "func"]
+}
+
+test "names within questions" {
+    for w in ["StateManager", "stateManager", "aBc"] { assert is_camel(w) }
+    for w in ["State", "HTTP", "my_State", "stateM", "ab"] { assert !is_camel(w) }
+}
+
+test "tests and examples count less" {
+    assert path_worth("src/app.py") == 1.0
+    assert path_worth("src/test_app.py") == 0.3
+    assert path_worth("tests/app.py") == 0.3
+    assert path_worth("src/latest.py") == 1.0
+    assert path_worth("lib/examples/a_test.go") == 0.09
+    assert path_worth("lib/index.d.ts") == 0.7
+    assert path_worth("a/__init__.py") == 0.5
+}
+
+test "paths are split" {
+    assert std.bytes.eq(stem_of("a.tar.gz"), "a.tar")
+    assert std.bytes.eq(stem_of(".bashrc"), ".bashrc")
+    assert std.bytes.eq(split_path("a/b/c.py").0, "a/b")
+    assert std.bytes.eq(split_path("c.py").1, "c.py")
+}
+
+test "the command line" {
+    let a = read_args(["related", "a.py:3", "../x", "-n", "9", "-l", "all", "--docs"])?
+    assert a.related && a.query == "a.py:3" && a.folder == "../x" && a.count == 9 && a.lines == ALL_LINES
+    let b = read_args(["related"])?
+    assert !b.related && b.query == "related"
+    let c = read_args(["--", "-n"])?
+    assert c.query == "-n"
+    let wrong: Vec<Vec<str>> = [["a", "b", "c"], ["a", "-n", "0"], ["a", "-n", "x"], ["a", "--what", "b"]]
+    for bad in wrong {
+        assert try { let _ = read_args(bad)?; false } catch { Trouble { .. } => true }
+    }
+}

@@ -1,0 +1,136 @@
+/// Searching an index. Each model gives its best pieces, the two lists are joined by their ranks, and then rules for code
+/// put them in order. The rules and all their numbers are those of semble.
+namespace scent
+
+@derive(Copy)
+pub struct Hit { piece: u32, score: f64 }
+
+/// The texts of the files that a search looks into.
+pub struct Texts { root: str, files: Map<u32, std.bytes.Bytes> }
+
+pub fn Texts.new(root: str) -> Texts { Texts { root: root.clone(), files: Map.new() } }
+
+/// The text of a piece. It is empty if the file went away.
+pub fn Texts.of(mut t: Texts, ix: [u8], piece: u32) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let file = file_of(ix, piece)
+    if !t.files.contains(file) {
+        t.files.insert(file, read_file("${t.root}/${std.text.from_utf8_lossy(path_of(ix, file))}"))
+    }
+    let out = std.bytes.Bytes.new()
+    let p = piece_of(ix, piece)
+    if t.files.get_view(file) is .Some(b) {
+        let end = if p.end.to_u64() < b.len() { p.end.to_u64() } else { b.len() }
+        if p.start.to_u64() < end { out.push_bytes(b.view_range(p.start.to_u64(), end)) }
+    }
+    out
+}
+
+/// The best pieces for a question, the best first.
+pub fn search(model: [u8], ix: [u8], query: str, limit: u64, mut texts: Texts) -> Vec<Hit> needs { std.sys.Fs } {
+    let r = Reader.new()
+    let sum = Vec.filled<i32>(WIDTH, 0)
+    r.ask_direction(model, query, mut sum)
+    let near = nearest(ix, sum, limit * 5)
+    let words = heaviest(ix, r.ask(model, query), limit * 5)
+    let symbol = is_symbol(query)
+    let share = if symbol { 0.3 } else { 0.5f64 }
+
+    let scores: Map<u32, f64> = Map.new()
+    for n in 0..near.len() { scores.insert(near[n].piece, share / (61 + n).to_f64()) }
+    for n in 0..words.len() {
+        let had = scores.get_cloned(words[n].piece) ?? 0.0
+        scores.insert(words[n].piece, had + (1.0 - share) / (61 + n).to_f64())
+    }
+    let hits: Vec<Hit> = []
+    for h in near { hits.push(Hit { piece: h.piece, score: scores.get_cloned(h.piece) ?? 0.0 }) }
+    for h in words { if !(near.any { x => x.piece == h.piece }) { hits.push(Hit { piece: h.piece, score: scores.get_cloned(h.piece) ?? 0.0 }) } }
+    if hits.is_empty() { return hits }
+    hits.sort_by { (a: Hit, b: Hit) -> std.Ordering =>
+        let c = piece_of(ix, a.piece).line.cmp(piece_of(ix, b.piece).line)
+        if c is .Equal { a.piece.cmp(b.piece) } else { c }
+    }
+    prefer_files(ix, mut hits)
+    let most = highest(hits)
+    if symbol { prefer_symbol(ix, query, most, mut hits, mut texts) }
+    else {
+        prefer_paths(ix, query, most, mut hits)
+        prefer_named(ix, query, most, mut hits, mut texts)
+    }
+    best(ix, mut hits, limit)
+}
+
+/// The pieces most like piece `n`, the best first.
+pub fn related(model: [u8], ix: [u8], n: u32, limit: u64, mut texts: Texts) -> Vec<Hit> needs { std.sys.Fs } {
+    let r = Reader.new()
+    let sum = Vec.filled<i32>(WIDTH, 0)
+    r.ask_direction(model, texts.of(ix, n), mut sum)
+    let out: Vec<Hit> = []
+    for h in nearest(ix, sum, limit + 1) { if h.piece != n && out.len() < limit { out.push(h) } }
+    out
+}
+
+/// The piece of a file with this line.
+pub fn piece_at(ix: [u8], path: str, line: u32) -> Option<u32> {
+    for f in 0..count_files(ix) {
+        if !std.bytes.eq(path_of(ix, f), path) { continue }
+        let (from, to) = pieces_of(ix, f)
+        for n in from..to { let p = piece_of(ix, n); if p.line <= line && line <= p.last_line { return .Some(n) } }
+    }
+    .None
+}
+
+/// Keeps the best `limit` scores, in order. Of two that are the same, the first stays first.
+priv fn keep(mut out: Vec<Hit>, limit: u64, h: Hit) {
+    if out.len() == limit { if h.score <= out[limit - 1].score { return }; out.truncate(limit - 1) }
+    out.push(h)
+    let i = out.len() - 1
+    while i > 0 && out[i - 1].score < h.score { out[i] = out[i - 1]; i = i - 1 }
+    out[i] = h
+}
+
+/// The pieces whose direction is nearest to that of `sum`.
+priv fn nearest(ix: [u8], sum: Vec<i32>, limit: u64) -> Vec<Hit> {
+    let q = std.bytes.Bytes.with_capacity(WIDTH)
+    let long = add_row(sum, mut q)
+    let out: Vec<Hit> = []
+    let (rows, _) = part(ix, ROWS)
+    let (lengths, _) = part(ix, LENGTHS)
+    for n in 0..count_pieces(ix) {
+        let score = dot(ix, rows + n.to_u64() * WIDTH, q.view_of()).to_f32() * float(ix, lengths + n.to_u64() * 4) * long
+        keep(mut out, limit, Hit { piece: n, score: score.to_f64() })
+    }
+    out
+}
+
+@inline
+priv fn dot(a: [u8], at: u64, b: [u8]) -> i32 {
+    let s0 = std.simd.i32x8.splat(0)
+    let s1 = std.simd.i32x8.splat(0)
+    let i = 0u64
+    while i < WIDTH {
+        s0 = std.simd.i8x32.sdot(s0, std.simd.i8x32.load(a, at + i), std.simd.i8x32.load(b, i))
+        s1 = std.simd.i8x32.sdot(s1, std.simd.i8x32.load(a, at + i + 32), std.simd.i8x32.load(b, i + 32))
+        i = i + 64
+    }
+    std.simd.i32x8.reduce_add(s0) + std.simd.i32x8.reduce_add(s1)
+}
+
+/// The pieces in which the words of a question weigh most.
+priv fn heaviest(ix: [u8], words: Weights, limit: u64) -> Vec<Hit> {
+    let sums = Vec.filled<f32>(count_pieces(ix).to_u64(), 0.0)
+    let (starts, _) = part(ix, POST_STARTS)
+    let (posts, _) = part(ix, POSTS)
+    for n in 0..words.ids.len() {
+        let at = starts + words.ids[n].to_u64() * 4
+        for i in std.bytes.load_u32_le(ix, at)..std.bytes.load_u32_le(ix, at + 4) {
+            let p = std.bytes.load_u32_le(ix, posts + i.to_u64() * 4)
+            let to = (p >> 8).to_u64()
+            sums[to] = sums[to] + words.values[n] * (p & 255).to_f32()
+        }
+    }
+    let out: Vec<Hit> = []
+    for n in 0..sums.len() { if sums[n] > 0.0 { keep(mut out, limit, Hit { piece: n.to_u32(), score: sums[n].to_f64() }) } }
+    out
+}
+
+priv fn highest(hits: Vec<Hit>) -> f64 { let m = 0.0f64; for h in hits { if h.score > m { m = h.score } }; m }
