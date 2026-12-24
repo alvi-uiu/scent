@@ -25,6 +25,7 @@ jobs:
           curl -fsSL -o blood-install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.21/tools/install/install.sh
           sh blood-install.sh --version 0.0.21
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build scent.main --release -o build/scent

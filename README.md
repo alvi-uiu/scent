@@ -90,6 +90,7 @@ The index lies in your cache folder and holds no code, only places and numbers. 
 With [Blood](https://github.com/anomalyco/blood) 0.0.21:
 
 ```sh
+blood pkg fetch
 blood build scent.main --release -o build/scent
 tools/get_model.sh build/scent build/model                  # downloads both models and packs them
 export SCENT_MODEL=$PWD/build/model
