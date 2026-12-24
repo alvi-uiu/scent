@@ -4,7 +4,6 @@
 
 https://github.com/user-attachments/assets/83d8f0d1-fde5-4d73-8a8b-5f067a030cf2
 
-
 ```console
 $ scent "how is the session cookie signed" -n 1 -l 3
 src/flask/sessions.py:284-296
@@ -19,6 +18,10 @@ An agent that looks for code with `grep` reads whole files to find a few lines. 
 - **Always up to date.** Each search looks for changed files first and reads only those again.
 - **Private.** No API key, no server, no GPU. The program has no right to use the network or to start other programs, and [Blood](https://github.com/anomalyco/blood), the language it is written in, holds it to that.
 - **Any language.** It needs no grammars.
+
+In a real terminal:
+
+![Three searches of Flask: how the session cookie is signed, how an exception becomes an error page, and a file written a second earlier](demo.gif)
 
 ## Install
 
