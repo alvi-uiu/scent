@@ -2,7 +2,11 @@
 
 **Code search for coding agents, in one small program.** Ask what the code does, get the place where it does it.
 
-https://github.com/user-attachments/assets/83d8f0d1-fde5-4d73-8a8b-5f067a030cf2
+
+
+https://github.com/user-attachments/assets/04250913-1f9e-4ca1-aa16-56b63355a466
+
+
 
 ```console
 $ scent "how is the session cookie signed" -n 1 -l 3
