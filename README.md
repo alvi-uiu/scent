@@ -14,10 +14,8 @@ An agent that looks for code with `grep` reads whole files to find a few lines. 
 
 - **Fast.** The first search of Flask takes 12 ms, with the index made on the way. The next takes 2.5 ms.
 - **Always up to date.** Each search looks for changed files first and reads only those again.
-- **Private.** No API key, no server, no GPU. The program has no right to use the network or to start other programs, and Blood, the language it is written in, holds it to that.
+- **Private.** No API key, no server, no GPU. The program has no right to use the network or to start other programs, and [Blood](https://github.com/anomalyco/blood), the language it is written in, holds it to that.
 - **Any language.** It needs no grammars.
-
-scent is a rebuild of [semble](https://github.com/MinishLab/semble) in [Blood](https://github.com/anomalyco/blood). It uses semble's two models and its rules for ordering results. Those are the hard part, and the credit for them is theirs.
 
 ## Install
 
@@ -55,7 +53,7 @@ scent "how to deploy" --docs                # documents; or --config, --all
 
 ## Compared with semble
 
-Both on the same laptop (Ryzen 5 5500U), with semble 0.9.2 and its models already downloaded. "First" makes the index, "again" uses it. Each is the time of the whole command.
+[semble](https://github.com/MinishLab/semble) is a popular code search tool for agents, and both use the same two models. I ran both on the same laptop (Ryzen 5 5500U), with semble 0.9.2 and its models already downloaded. "First" makes the index, "again" uses it. Each is the time of the whole command.
 
 | | semble, first | scent, first | semble, again | scent, again |
 | --- | --: | --: | --: | --: |
@@ -103,6 +101,8 @@ python3 tests/test_update.py build/scent build/model .      # an updated index e
 
 I also compared 4,542 texts, with every Unicode character among them. All words were the same, and no number differed by more than 0.000001.
 
-## Licence
+## Credits and licence
 
-MIT. See [NOTICE.md](NOTICE.md) for what comes from semble.
+The two models and the rules for ordering results are by the authors of [semble](https://github.com/MinishLab/semble), under the MIT licence. [NOTICE.md](NOTICE.md) has the details.
+
+scent is under the MIT licence too.

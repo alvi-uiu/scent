@@ -1,6 +1,6 @@
-# What scent is built on
+# Work by others in scent
 
-scent is a rebuild of [semble](https://github.com/MinishLab/semble). These parts come from it and its authors, all under the MIT licence:
+These parts come from [semble](https://github.com/MinishLab/semble) and its authors, all under the MIT licence:
 
 - how the results of the two models are joined and ordered (`search.blood`, `rules.blood`), and the list of file types (`kinds.blood`)
 - the models [blink-code-16M-int8](https://huggingface.co/minishlab/blink-code-16M-int8) and [shimmer](https://huggingface.co/minishlab/shimmer), whose numbers are in scent's model file
