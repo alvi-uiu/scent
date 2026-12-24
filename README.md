@@ -1,12 +1,8 @@
 # scent
 
-**Code search for coding agents, in one small program.** Ask what the code does, get the place where it does it.
-
-
+**Code search for coding agents, in one small program.** A question about what the code does returns the place where it does it.
 
 https://github.com/user-attachments/assets/04250913-1f9e-4ca1-aa16-56b63355a466
-
-
 
 ```console
 $ scent "how is the session cookie signed" -n 1 -l 3
@@ -16,16 +12,14 @@ class SecureCookieSessionInterface(SessionInterface):
     through the :mod:`itsdangerous` module.
 ```
 
-An agent that looks for code with `grep` reads whole files to find a few lines. With scent it gets the lines.
-
-- **Fast.** The first search of Flask takes 12 ms, with the index made on the way. The next takes 2.5 ms.
-- **Always up to date.** Each search looks for changed files first and reads only those again.
-- **Private.** No API key, no server, no GPU. The program has no right to use the network or to start other programs, and [Blood](https://github.com/anomalyco/blood), the language it is written in, holds it to that.
-- **Any language.** It needs no grammars.
-
-In a real terminal:
-
 ![Three searches of Flask: how the session cookie is signed, how an exception becomes an error page, and a file written a second earlier](demo.gif)
+
+## Features
+
+- **Fast.** The first search of Flask takes 12 ms, including the index. The next takes 2.5 ms.
+- **Always up to date.** Each search checks for changed files and reads only those again.
+- **Private.** No API key, server or GPU. The program has no permission to use the network or to start other programs, which is enforced by [Blood](https://github.com/anomalyco/blood), the language it is written in.
+- **Any programming language.** No grammars are required.
 
 ## Install
 
@@ -33,9 +27,9 @@ In a real terminal:
 curl -fsSL https://raw.githubusercontent.com/alvi-uiu/scent/main/install.sh | sh
 ```
 
-For Linux (x86-64 and ARM) and Macs with Apple silicon. It puts the program in `~/.local/bin` and its model in `~/.local/share/scent`. To remove scent, delete both, and `~/.cache/scent` (on a Mac `~/Library/Caches/scent`).
+Linux (x86-64, ARM) and macOS (Apple silicon). The program is stored in `~/.local/bin`, its model in `~/.local/share/scent`, and the index in `~/.cache/scent` (`~/Library/Caches/scent` on macOS). To uninstall, delete all three.
 
-## Give it to your agent
+## Agent setup
 
 ```sh
 claude mcp add --scope user scent -- scent mcp      # Claude Code
@@ -48,71 +42,81 @@ For OpenCode, in `opencode.json`:
 { "mcp": { "scent": { "type": "local", "command": ["scent", "mcp"] } } }
 ```
 
-The agent gets two tools: `search`, and `related` for code like the code at a place.
+The agent receives two tools: `search`, and `related`, which finds code similar to a given place.
 
-## Use it yourself
+## Command line
 
 ```sh
-scent "where are errors handled"            # this folder
+scent "where are errors handled"            # the current folder
 scent SessionStore ../shop                  # a name, in another folder
-scent related src/login.py:42               # code like the code there
-scent "how to deploy" --docs                # documents; or --config, --all
+scent related src/login.py:42               # code similar to the code there
+scent "how to deploy" --docs                # documents; also --config, --all
 ```
 
-`-n 10` shows more places, `-l all` shows them whole, `--json` is for scripts. scent leaves out what `.gitignore` and `.ignore` name.
+| Option | Effect |
+| --- | --- |
+| `-n 10` | Number of results |
+| `-l all` | Show results in full |
+| `--json` | Output for scripts |
 
-## Compared with semble
+Files listed in `.gitignore` and `.ignore` are skipped.
 
-[semble](https://github.com/MinishLab/semble) is a popular code search tool for agents, and both use the same two models. I ran both on the same laptop (Ryzen 5 5500U), with semble 0.9.2 and its models already downloaded. "First" makes the index, "again" uses it. Each is the time of the whole command.
+## Comparison with semble
 
-| | semble, first | scent, first | semble, again | scent, again |
+[semble](https://github.com/MinishLab/semble) is a code search tool for agents that uses the same two models. Times are for the whole command on a Ryzen 5 5500U, with semble 0.9.2 and its models already downloaded. The first search builds the index.
+
+| | semble, first | scent, first | semble, next | scent, next |
 | --- | --: | --: | --: | --: |
 | Flask | 1,398 ms | **12 ms** | 1,325 ms | **2.5 ms** |
 | Rails (the part in the benchmark) | 1,469 ms | **17 ms** | 1,346 ms | **5.1 ms** |
 | Laravel | 3,444 ms | **116 ms** | 1,500 ms | **12.5 ms** |
 
-Most of semble's time is Python starting and loading the models. Its agent server does that once, so inside an agent the difference is much smaller than here.
+Most of semble's time is spent starting Python and loading the models. Its agent server does this once, so the difference inside an agent is much smaller.
 
-**Quality is the same.** On semble's own benchmark, 1,251 questions about 63 projects in 19 languages:
+Results on semble's benchmark of 1,251 questions about 63 projects in 19 languages:
 
 | | semble | scent |
 | --- | --: | --: |
 | NDCG@10 (higher is better) | 0.856 | 0.859 |
-| Code given for each question, ten results | 7,919 characters | **6,123 characters** |
-| Installed | 312 MB | **21 MB** |
+| Code returned per question, ten results | 7,919 characters | **6,123 characters** |
+| Installed size | 312 MB | **21 MB** |
 
-The difference in NDCG is +0.003, with a 95% interval from −0.003 to +0.009, so neither is better. The questions were written by the authors of semble with an AI model.
+The NDCG difference is not significant (+0.003, 95% interval −0.003 to +0.009).
 
-What semble has and scent doesn't: searching a git address, searching several projects at once, Windows, and an installer for many agents.
+semble also supports searching a git address, searching several projects at once, Windows, and automatic setup for many agents. scent does not.
 
 ## How it works
 
-1. **Cut.** Files are cut into pieces of up to 750 bytes, where a reader would cut them: at little indentation, after a blank line, never between a comment and its function. semble uses a grammar for each language here. On its benchmark that made no difference.
-2. **Read.** One model gives each piece a direction, the average of a row of 256 numbers for each word. The other gives it weights for its words and for related words. Both are tables, so nothing has to be computed by layers.
-3. **Search.** Both models rank the pieces and the ranks are added up. Then rules for code apply: a definition beats a use, a file with a fitting name beats others, and tests and examples come later.
+1. **Split.** Files are divided into pieces of up to 750 bytes at natural boundaries, such as blank lines and low indentation. A comment stays with its function.
+2. **Index.** One model represents each piece as a vector of 256 numbers. The other assigns weights to its words and to related words. Both are lookup tables, so no neural network runs.
+3. **Rank.** The rankings of both models are combined and adjusted for code: definitions rank above uses, files with matching names rank higher, and tests and examples rank lower.
 
-The index lies in your cache folder and holds no code, only places and numbers. A project of 12,000 pieces needs 10 MB.
+The index contains only positions and numbers, no code. A project of 12,000 pieces needs 10 MB.
 
-## Build and test it
+## Build from source
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.21:
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.21, and on Linux Clang and LLD 18.
 
 ```sh
 blood pkg fetch
 blood build scent.main --release -o build/scent
-tools/get_model.sh build/scent build/model                  # downloads both models and packs them
+tools/get_model.sh build/scent build/model                  # downloads and packs both models
 export SCENT_MODEL=$PWD/build/model
+```
 
-blood test                                                  # the rules, the cutter, the command line
+Tests:
+
+```sh
+blood test                                                  # ranking rules, splitting, command line
 python3 tools/compare.py build/scent build/model            # both models against the originals
 python3 tests/test_cli.py build/scent build/model           # the command and the agent server
 python3 tests/test_update.py build/scent build/model .      # an updated index equals a new one
 ```
 
-I also compared 4,542 texts, with every Unicode character among them. All words were the same, and no number differed by more than 0.000001.
+## Credits
 
-## Credits and licence
+The two models and the ranking rules are by the authors of [semble](https://github.com/MinishLab/semble), under the MIT license. See [NOTICE.md](NOTICE.md).
 
-The two models and the rules for ordering results are by the authors of [semble](https://github.com/MinishLab/semble), under the MIT licence. [NOTICE.md](NOTICE.md) has the details.
+## License
 
-scent is under the MIT licence too.
+MIT
