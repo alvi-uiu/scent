@@ -2,6 +2,9 @@
 
 **Code search for coding agents, in one small program.** Ask what the code does, get the place where it does it.
 
+https://github.com/user-attachments/assets/83d8f0d1-fde5-4d73-8a8b-5f067a030cf2
+
+
 ```console
 $ scent "how is the session cookie signed" -n 1 -l 3
 src/flask/sessions.py:284-296
